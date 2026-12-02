@@ -53,8 +53,13 @@ CERT_DIR = DATA_DIR / "certs"
 DEFAULT_RECS_BASE_URL = "https://gsc-europa.eu/acas/recs"
 DEFAULT_BGD_BASE_URL = "https://gsc-europa.eu/acas/bgd"
 
-# SAS Online Server Configuration
-SAS_SERVER_BASE_URL = "https://217.111.132.9:50567"
+# SAS Online Server Configuration — single-sourced from the site config
+# (site_config.json / SASLIB_SAS_SERVER_BASE_URL).
+from utils.site import SAS_SERVER_BASE_URL, SSH_JUMP_HOST, http_timeout
+from urllib.parse import urlparse as _urlparse
+_SAS_URL_PARTS = _urlparse(SAS_SERVER_BASE_URL)
+SAS_SERVER_HOST = _SAS_URL_PARTS.hostname or ""
+SAS_SERVER_PORT = _SAS_URL_PARTS.port or 443
 SAS_CERT_ENDPOINT = "/cert"
 SAS_RECS_ENDPOINT = "/sas/recs"
 SAS_SLOG_ENDPOINT = "/SLOG"
@@ -129,15 +134,17 @@ def get_ssh_config(cfg: Optional[Dict[str, Any]] = None) -> SSHTunnelConfig:
     if cfg is None:
         cfg = load_config() or {}
     
+    # Defaults derive from the site config: the tunnel target is the SAS
+    # server itself and the jump host is deployment-specific.
     return SSHTunnelConfig(
         enabled=bool(cfg.get("ssh_enabled", False)),
-        ssh_host=cfg.get("ssh_host", "sps1.uab.cat"),
-        ssh_port=int(cfg.get("ssh_port", 22)),
+        ssh_host=cfg.get("ssh_host") or SSH_JUMP_HOST,
+        ssh_port=int(cfg.get("ssh_port") or 22),
         username=cfg.get("ssh_username", ""),
         password=cfg.get("ssh_password", ""),
-        remote_host=cfg.get("ssh_remote_host", "217.111.132.9"),
-        remote_port=int(cfg.get("ssh_remote_port", 50567)),
-        local_port=int(cfg.get("ssh_local_port", 50567)),
+        remote_host=cfg.get("ssh_remote_host") or SAS_SERVER_HOST,
+        remote_port=int(cfg.get("ssh_remote_port") or SAS_SERVER_PORT),
+        local_port=int(cfg.get("ssh_local_port") or SAS_SERVER_PORT),
     )
 
 
@@ -432,7 +439,7 @@ def ssh_tunnel_context(cfg: Optional[Dict[str, Any]] = None) -> Generator[Option
         cfg = load_config() or {}
     
     ssh_config = get_ssh_config(cfg)
-    original_url = cfg.get("online_server_url", SAS_SERVER_BASE_URL)
+    original_url = cfg.get("online_server_url") or SAS_SERVER_BASE_URL
     
     if not ssh_config.enabled:
         # SSH disabled, use original URL
@@ -555,7 +562,7 @@ def download_sas_certificate(
     try:
         _debug(f"Downloading certificate from {cert_url}")
         # Use verify=False because we're downloading the cert itself
-        response = requests.get(cert_url, timeout=timeout, verify=False)
+        response = requests.get(cert_url, timeout=http_timeout(read=timeout), verify=False)
         response.raise_for_status()
         
         cert_path.write_bytes(response.content)
@@ -828,7 +835,7 @@ def download_recs_online(
     
     try:
         # Make request
-        response = requests.get(url, params=params, timeout=timeout, verify=verify)
+        response = requests.get(url, params=params, timeout=http_timeout(read=timeout), verify=verify)
         response.raise_for_status()
         
         _debug(f"Response status: {response.status_code}, size: {len(response.content)} bytes")
@@ -1028,7 +1035,7 @@ def download_slog(
     
     try:
         _debug(f"Downloading SLOG from {url}")
-        response = requests.get(url, timeout=timeout, verify=verify)
+        response = requests.get(url, timeout=http_timeout(read=timeout), verify=verify)
         response.raise_for_status()
         
         output_path.write_bytes(response.content)
@@ -1105,7 +1112,7 @@ def download_recs_file(
     
     try:
         _debug(f"Downloading {filename} from {url}")
-        response = requests.get(url, timeout=timeout, verify=verify_ssl)
+        response = requests.get(url, timeout=http_timeout(read=timeout), verify=verify_ssl)
         response.raise_for_status()
         
         output_path.write_bytes(response.content)
@@ -1213,7 +1220,7 @@ def download_bgd_files(
         response = requests.get(
             base_url,
             params=request_params,
-            timeout=timeout,
+            timeout=http_timeout(read=timeout),
             verify=verify_ssl,
         )
         response.raise_for_status()
@@ -1271,6 +1278,7 @@ def _run_pipeline_kwargs(
     auth_periodicity_sec: float = 30.0,
     recs_kdi: int = 1,
     recs_directory: Optional[str] = None,
+    bgd_file_path: Optional[str] = None,
     online_mode: bool = False,
     recs_file_enabled: bool = True,
     bgd_file_enabled: bool = True,
@@ -1463,33 +1471,40 @@ def _run_pipeline_kwargs(
             )
             results["bgd"]["source"] = "online"
         else:
-            # Local file mode - first check for local files
-            local_bgd = find_local_bgd_files(bgd_output)
-            
+            # Local file mode: ConfigInit.bgd_file_path (file or directory)
+            # takes precedence over the block's own bgd-output-dir.
+            scan_target = bgd_output
+            if bgd_file_path:
+                scan_target = Path(bgd_file_path)
+                if not scan_target.is_absolute():
+                    scan_target = BASE_DIR / scan_target
+
+            if scan_target.is_file():
+                local_bgd = [str(scan_target)]
+            else:
+                local_bgd = find_local_bgd_files(scan_target)
+
             if local_bgd:
-                _debug(f"Found {len(local_bgd)} local BGD file(s) in {bgd_output}")
+                _debug(f"Found {len(local_bgd)} local BGD file(s) in {scan_target}")
                 results["bgd"] = {
                     "success": True,
                     "files": local_bgd,
                     "errors": [],
-                    "output_dir": str(bgd_output),
+                    "output_dir": str(scan_target),
                     "source": "local",
                 }
             else:
-                _debug(f"No local BGD files found in {bgd_output}, downloading from GSC...")
-                try:
-                    bgd_request = json.loads(cfg.get("bgd-request-json", "{}"))
-                except json.JSONDecodeError:
-                    bgd_request = {}
-
-                results["bgd"] = download_bgd_files(
-                    base_url=cfg.get("bgd-base-url", DEFAULT_BGD_BASE_URL),
-                    request_params=bgd_request,
-                    output_dir=bgd_output,
-                    timeout=int(cfg.get("timeout-seconds", 30)),
-                    verify_ssl=bool(cfg.get("verify-ssl", True)),
-                )
-                results["bgd"]["source"] = "download"
+                # No GSC fallback: the standalone BGD endpoints are not
+                # deployed — BGD files arrive inside the RECS TAR instead.
+                _debug(f"No local BGD files found in {scan_target}; "
+                       "relying on the BGD bundled with the RECS download")
+                results["bgd"] = {
+                    "success": True,
+                    "files": [],
+                    "errors": [],
+                    "output_dir": str(scan_target),
+                    "source": "local",
+                }
 
     return results
 
@@ -1568,6 +1583,7 @@ def run_pipeline(
         auth_periodicity_sec=float(g.get("auth_periodicity_sec") or 30.0),
         recs_kdi=int(g.get("recs_kdi") or 0),
         recs_directory=g.get("recs_directory"),
+        bgd_file_path=g.get("bgd_file_path"),
         online_mode=False,
         recs_file_enabled=recs_file_enabled,
         bgd_file_enabled=bgd_file_enabled,
@@ -1576,7 +1592,13 @@ def run_pipeline(
     recs_block = raw.get("recs") or {}
     bgd_block = raw.get("bgd") or {}
     recs_files = list(recs_block.get("files") or [])
-    bgd_files = list(bgd_block.get("files") or [])
+    # The SAS server bundles the .BGD (and its signature) inside the RECS TAR
+    # since jul-2026, so the primary source of BGD files is the RECS download
+    # itself; merge with anything the standalone local/BGD flow found.
+    bgd_files = list(recs_block.get("bgd_files") or [])
+    for _f in (bgd_block.get("files") or []):
+        if _f not in bgd_files:
+            bgd_files.append(_f)
 
     return {
         "outputs": {

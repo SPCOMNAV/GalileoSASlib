@@ -291,16 +291,15 @@ def compute_satellite_position_almanac(
         # Get target time in GST
         target_wn, target_tow = GalileoTime.from_datetime(target_dt).week_tow
         
-        # Time from almanac reference epoch
-        # Handle week rollover
+        # Time from almanac reference epoch: the week difference is already
+        # accounted for, so tk is the TRUE elapsed time and must NOT be folded
+        # into +/-302400 s (that GPS-style normalisation only applies when the
+        # week number is unknown). Galileo repeats its ground track every 10
+        # days (17 orbits), so removing a whole week (11.93 orbits) shifted
+        # every satellite ~25 deg along its orbit for almanacs older than
+        # half a week (GSC almanacs are typically several days old).
         week_diff = target_wn - week
         tk = target_tow - toa + week_diff * 7 * 24 * 3600
-        
-        # Normalize (-302400 to 302400 seconds)
-        if tk > 302400:
-            tk -= 604800
-        elif tk < -302400:
-            tk += 604800
         
         # Mean anomaly at target time
         mk = m0 + n0 * tk

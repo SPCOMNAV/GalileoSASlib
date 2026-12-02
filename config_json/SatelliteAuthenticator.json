@@ -1,14 +1,8 @@
 {
   "kappa": 3.0,
   "sigma_auth_m": null,
-  "auth_reference_signal": "AUTO",
   "auto_calibrate_offset": true,
   "receiver_offset_samples": 0.0,
-  "bgd_e1_e6_m": 0.0,
-  "iono_e1_delay_m": 0.0,
-  "iono_correction": "off",
-  "receiver_altitude_m": 0.0,
-  "iono_gal_coeffs": "",
   "min_snr_db": 10.0,
   "min_ppsp_db": 5.0,
   "sigma_hwbrx_m": 0.0,
@@ -18,7 +12,7 @@
   "sigma_mp_e6_m": 0.6,
   "sigma_noise_e1_m": 0.4,
   "sigma_noise_e6_m": 2.5,
-  "generate_plots": true,
+  "generate_plots": false,
   "save_results": true,
   "output_directory": "results/authentication"
 }

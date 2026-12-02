@@ -1371,6 +1371,7 @@ def _run_pipeline_legacy(
     receiver_lat: Optional[float] = None,
     receiver_lon: Optional[float] = None,
     epoch: Optional[datetime] = None,
+    bgd_meters: Optional[Mapping[Any, Any]] = None,
     **kwargs,
 ) -> Dict[str, Any]:
     """
@@ -1445,9 +1446,26 @@ def _run_pipeline_legacy(
     # === Extract configuration ===
     kappa = coerce_float(config.get("kappa", defaults.get("kappa", 3.0)), 3.0)
     
+    # Per-PRN BGD(E1,E6) map from the broadcast .BGD file (parser output).
+    # Keys may arrive as str after JSON round-trips — normalize to int.
+    bgd_meters_by_prn: Dict[int, float] = {}
+    for _k, _v in (bgd_meters or {}).items():
+        try:
+            bgd_meters_by_prn[int(_k)] = float(_v)
+        except (TypeError, ValueError):
+            continue
+
     # Error model parameters (Table 1 from paper - defaults for NO BGD/iono correction)
     sigma_hwbrx = coerce_float(config.get("sigma_hwbrx_m", defaults.get("sigma_hwbrx_m")), 0.0)
     sigma_bgd = coerce_float(config.get("sigma_bgd_m", defaults.get("sigma_bgd_m")), 1.5)
+    # With the per-PRN BGD file applied the BGD uncertainty is removed
+    # (Table 1: σ_BGD = 0.0 with BGD file). An explicit sigma_bgd_m in the
+    # block config always wins over this automatic tie-in.
+    if bgd_meters_by_prn and "sigma_bgd_m" not in config:
+        sigma_bgd = 0.0
+        sigma_bgd_source = "auto_zero_bgd_file"
+    else:
+        sigma_bgd_source = "config" if "sigma_bgd_m" in config else "default"
     sigma_iono = coerce_float(config.get("sigma_iono_e1_m", defaults.get("sigma_iono_e1_m")), 15.0)
     sigma_mp_e1 = coerce_float(config.get("sigma_mp_e1_m", defaults.get("sigma_mp_e1_m")), 3.0)
     sigma_mp_e6 = coerce_float(config.get("sigma_mp_e6_m", defaults.get("sigma_mp_e6_m")), 0.6)
@@ -1512,20 +1530,9 @@ def _run_pipeline_legacy(
             except ValueError:
                 gal_coeffs = None
 
-    # Use custom sigma_auth or calculate from components (Eq.24)
-    sigma_auth_override = config.get("sigma_auth_m")
-    # Check for actual value (not empty string or None)
-    if sigma_auth_override is not None and sigma_auth_override != "":
-        sigma_auth = coerce_float(sigma_auth_override, 9.2)
-    else:
-        sigma_auth = calculate_sigma_auth(
-            sigma_hwbrx, sigma_bgd, sigma_iono,
-            sigma_mp_e1, sigma_mp_e6,
-            sigma_noise_e1, sigma_noise_e6
-        )
-    
-    gamma_auth = calculate_gamma_auth(sigma_auth, kappa)
-    
+    # NOTE: sigma_auth / gamma_auth are computed AFTER the iono source chain
+    # below, so σ_iono can auto-match the source actually applied per run.
+
     # Get correlation results
     correlation_results = config.get("correlation_results", {})
     e1_results = correlation_results.get("e1_results", [])
@@ -1634,64 +1641,309 @@ def _run_pipeline_legacy(
         
         raw_deltas[prn] = raw_delta
 
-    # ── Per-PRN NeQuick-G ionospheric slant delay (E1) ───────────────────────
-    # Computed for every E1B/E6C pair when iono_correction == "nequick".  Each
-    # PRN gets its own I_E1 (depends on its elevation/azimuth), which feeds the
-    # per-PRN deterministic δ in the manual branch below.  In auto-calibrate
-    # mode it is reported for diagnostics only (the median already absorbs iono).
+    # ── Per-PRN ionospheric slant delay I_E1: source chain ───────────────────
+    # iono_correction selects the source(s):
+    #   "auto"      → best available per PRN: iono_free > maps > nequick
+    #   "iono_free" → dual-frequency geometry-free measurement (E1B↔E6B, both
+    #                 public): I_E1 = (δ_meas − BGD − HWB_rx)/(f1²/f6²−1).
+    #                 Measured on the SAME line of sight — no model. Must use
+    #                 the PUBLIC pair (never E6C) or the correction would
+    #                 cancel the very observable being authenticated.
+    #   "maps"      → UPC IonSAT UQRG global TEC maps (IONEX, chapman.upc.es);
+    #                 σ per PRN from the file's own RMS maps.
+    #   "nequick"   → NeQuick-G broadcast model (always-available floor).
+    # Each PRN records which source produced its I_E1; the per-PRN value feeds
+    # the deterministic δ in the manual branch below. In auto-calibrate mode it
+    # is reported for diagnostics only (the median already absorbs iono).
     iono_by_prn: Dict[int, Dict[str, Any]] = {}
     iono_e1_delay_by_prn: Dict[int, float] = {}
     iono_status = "off"
-    if iono_correction == "nequick":
+    _IONO_SOURCES = ("iono_free", "maps", "nequick")
+    if iono_correction in _IONO_SOURCES or iono_correction == "auto":
+        source_order = (list(_IONO_SOURCES) if iono_correction == "auto"
+                        else [iono_correction])
+        pair_prns = sorted(set(e1b_by_prn) & set(e6c_by_prn))
         sat_positions = {}
         if isinstance(ephemerides_data, dict):
             sat_positions = ephemerides_data.get("satellite_positions") or {}
-        try:
-            from utils.ionosphere import estimate_iono_delay_e1_m, NEQUICK_AVAILABLE
-        except Exception:
-            estimate_iono_delay_e1_m, NEQUICK_AVAILABLE = None, False
+        _geometry_ok = (receiver_lat is not None and receiver_lon is not None
+                        and epoch is not None)
 
-        if not NEQUICK_AVAILABLE:
-            iono_status = "nequick_unavailable"
+        # ── Source 1: iono_free — E1B↔E6B geometry-free (public signals) ────
+        ionofree_by_prn: Dict[int, Dict[str, Any]] = {}
+        if "iono_free" in source_order:
+            _hwb_m = (receiver_offset_samples / sample_rate_hz) * SPEED_OF_LIGHT
+            _sigma_if = (math.sqrt(sigma_noise_e1 ** 2 + sigma_noise_e6 ** 2)
+                         / iono_freq_factor)
+            for prn in pair_prns:
+                e1b_r, e6b_r = e1b_by_prn.get(prn), e6b_by_prn.get(prn)
+                if not e1b_r or not e6b_r:
+                    continue
+                # Use the UNMATCHED E1B peak (snapshot-start origin, same
+                # epoch as the E6B acquisition). The matched peak is
+                # referenced to the ECS window origin — mixing origins would
+                # corrupt the geometry-free difference.
+                _d_e1b = e1b_r.get("peak_index_interp",
+                                   e1b_r.get("peak_index", 0))
+                _d_e6b = e6b_r.get("peak_index_interp",
+                                   e6b_r.get("peak_index", 0))
+                # Fold BOTH phases to the E6 code period (1 ms): E6B is only
+                # reported mod 1 ms, while E1B spans its 4 ms period — folding
+                # to 4 ms would leave a k·1 ms ambiguity (the iono/bias
+                # differential is ≪ 0.5 ms, so the 1 ms fold is unambiguous).
+                _p1 = _d_e1b % e6_period_samples
+                _p6 = _d_e6b % e6_period_samples
+                _d = _p6 - _p1
+                if _d > e6_period_samples / 2:
+                    _d -= e6_period_samples
+                elif _d < -e6_period_samples / 2:
+                    _d += e6_period_samples
+                _d_m = (_d / sample_rate_hz) * SPEED_OF_LIGHT
+                _bgd_m = bgd_meters_by_prn.get(prn, bgd_e1_e6_m)
+                _i_e1 = (_d_m - _bgd_m - _hwb_m) / iono_freq_factor
+                if not (-5.0 <= _i_e1 <= 40.0):  # nonphysical → reject
+                    console_log("SatelliteAuthenticator",
+                                f"PRN {prn}: iono_free I_E1={_i_e1:.2f} m out of "
+                                f"range — falling back to next source")
+                    continue
+                ionofree_by_prn[prn] = {
+                    "available": True, "source": "iono_free",
+                    "iono_e1_m": _i_e1,
+                    "delta_e6b_e1b_m": _d_m,
+                    "bgd_used_m": _bgd_m, "hwb_used_m": _hwb_m,
+                    "sigma_iono_e1_m": _sigma_if,
+                    "stec_tecu": _i_e1 / 0.16238 if _i_e1 else None,
+                    "vtec_tecu": None, "elevation_deg": None,
+                    "error": None,
+                }
+
+        # ── Source 2: maps — UQRG IONEX grid (lazy: fetched on first need, so
+        # runs fully covered by iono_free never touch the network) ──────────
+        _ionex_state = {"grid": None, "tried": False}
+        _est_maps = None
+        if "maps" in source_order and _geometry_ok:
+            try:
+                from utils.ionex import (ensure_ionex_grid as _ensure_grid,
+                                         estimate_iono_delay_e1_maps as _est_maps)
+            except Exception:
+                _est_maps = None
+
+        def _get_ionex_grid():
+            if _ionex_state["tried"] or _est_maps is None:
+                return _ionex_state["grid"]
+            _ionex_state["tried"] = True
+            try:
+                grid, _err = _ensure_grid(
+                    epoch,
+                    logger=lambda m: console_log("SatelliteAuthenticator",
+                                                 f"[IONEX] {m}"))
+                if grid is None:
+                    console_log("SatelliteAuthenticator",
+                                f"IONEX maps unavailable: {_err}")
+                _ionex_state["grid"] = grid
+            except Exception as exc:
+                console_log("SatelliteAuthenticator",
+                            f"IONEX maps unavailable: {exc}")
+            return _ionex_state["grid"]
+
+        # ── Source 3: nequick — broadcast model (existing floor) ────────────
+        _est_nequick, _nequick_ready = None, False
+        if "nequick" in source_order:
+            try:
+                from utils.ionosphere import (estimate_iono_delay_e1_m as _est_nequick,
+                                              NEQUICK_AVAILABLE)
+            except Exception:
+                _est_nequick, NEQUICK_AVAILABLE = None, False
+            _nequick_ready = (NEQUICK_AVAILABLE and gal_coeffs is not None
+                              and _geometry_ok)
+            if not _nequick_ready and iono_correction == "nequick":
+                if not NEQUICK_AVAILABLE:
+                    iono_status = "nequick_unavailable"
+                    console_log("SatelliteAuthenticator",
+                                "Iono correction requested but the 'nequick' package "
+                                "is not installed (pip install nequick); skipping.")
+                elif gal_coeffs is None:
+                    iono_status = "no_gal_coeffs"
+                    console_log("SatelliteAuthenticator",
+                                "Iono correction requested but no GAL coefficients "
+                                "available; set 'iono_gal_coeffs' in config.")
+                else:
+                    iono_status = "no_geometry"
+                    console_log("SatelliteAuthenticator",
+                                "Iono correction requested but receiver position or "
+                                "epoch is missing; skipping iono correction.")
+
+        # ── Per-PRN selection: first source in priority order that delivers ─
+        for prn in pair_prns:
+            _pos = (sat_positions.get(prn) or sat_positions.get(str(prn))
+                    or sat_positions.get(f"E{prn:02d}"))
+            info = None
+            for _src in source_order:
+                if _src == "iono_free":
+                    info = ionofree_by_prn.get(prn)
+                elif _src == "maps" and _est_maps is not None and _pos:
+                    _grid = _get_ionex_grid()
+                    if _grid is None:
+                        info = None
+                    else:
+                        try:
+                            info = _est_maps(
+                                _grid, float(receiver_lat), float(receiver_lon),
+                                receiver_altitude_m,
+                                float(_pos["x"]), float(_pos["y"]), float(_pos["z"]),
+                                epoch)
+                        except Exception as exc:
+                            console_log("SatelliteAuthenticator",
+                                        f"PRN {prn}: IONEX maps failed: {exc}")
+                            info = None
+                elif _src == "nequick" and _nequick_ready and _pos:
+                    try:
+                        info = _est_nequick(
+                            gal_coeffs[0], gal_coeffs[1], gal_coeffs[2],
+                            float(receiver_lat), float(receiver_lon),
+                            receiver_altitude_m,
+                            float(_pos["x"]), float(_pos["y"]), float(_pos["z"]),
+                            epoch)
+                        if info is not None:
+                            info = dict(info)
+                            info.setdefault("source", "nequick")
+                    except Exception as exc:
+                        console_log("SatelliteAuthenticator",
+                                    f"PRN {prn}: NeQuick iono failed: {exc}")
+                        info = None
+                if info and info.get("available") and info.get("iono_e1_m") is not None:
+                    break
+                info = None
+            if info is None:
+                continue
+            iono_by_prn[prn] = info
+            iono_e1_delay_by_prn[prn] = float(info["iono_e1_m"])
+            _src_name = info.get("source", "?")
+            _elev = info.get("elevation_deg")
             console_log("SatelliteAuthenticator",
-                        "Iono correction requested but the 'nequick' package is not "
-                        "installed (pip install nequick); skipping iono correction.")
-        elif gal_coeffs is None:
-            iono_status = "no_gal_coeffs"
+                        f"PRN {prn}: iono[{_src_name}] I_E1={info['iono_e1_m']:.2f} m"
+                        + (f" (elev {_elev:.1f}°)" if _elev is not None else "")
+                        + f" → δI=I_E1·{iono_freq_factor:.3f}="
+                          f"{info['iono_e1_m'] * iono_freq_factor:.2f} m")
+        if iono_e1_delay_by_prn:
+            _used = sorted({i.get("source", "?") for p, i in iono_by_prn.items()
+                            if p in iono_e1_delay_by_prn})
+            iono_status = "applied(" + "+".join(_used) + ")"
+        elif iono_status == "off":
+            iono_status = "unavailable"
+
+    # ── σ_iono auto-selection ────────────────────────────────────────────────
+    # An explicit sigma_iono_e1_m in the block config always wins (mirrors the
+    # sigma_bgd auto-zero convention). Otherwise, when the chain delivered
+    # per-PRN corrections, σ_iono matches the applied source: iono_free →
+    # propagated code noise, maps → the file's own RMS (fallback 1.5 m),
+    # nequick → 3.5 m (Table 1). Conservative: max across applied PRNs.
+    _SIGMA_IONO_DEFAULT_BY_SOURCE = {"nequick": 3.5, "maps": 1.5}
+    _sigma_iono_explicit = config.get("sigma_iono_e1_m") not in (None, "")
+    if _sigma_iono_explicit:
+        sigma_iono_source = "config"
+    elif iono_e1_delay_by_prn:
+        _sigmas = []
+        for _prn in iono_e1_delay_by_prn:
+            _info = iono_by_prn.get(_prn) or {}
+            _s = _info.get("sigma_iono_e1_m")
+            if _s is None:
+                _s = _SIGMA_IONO_DEFAULT_BY_SOURCE.get(
+                    _info.get("source", ""), sigma_iono)
+            _sigmas.append(float(_s))
+        # γ_auth is a single global threshold: if any cross-band-tested PRN
+        # (raw_deltas = E1B∩E6C pairs) got NO per-PRN correction, it is tested
+        # uncorrected — keep the no-correction σ in the max so the threshold
+        # stays honest for it.
+        _uncovered = set(raw_deltas) - set(iono_e1_delay_by_prn)
+        if _uncovered:
+            _sigmas.append(sigma_iono)  # the no-correction default (15 m)
             console_log("SatelliteAuthenticator",
-                        "Iono correction requested but no GAL coefficients available "
-                        "(RINEX header may be stripped); set 'iono_gal_coeffs' in config.")
-        elif receiver_lat is None or receiver_lon is None or epoch is None:
-            iono_status = "no_geometry"
-            console_log("SatelliteAuthenticator",
-                        "Iono correction requested but receiver position or epoch is "
-                        "missing; skipping iono correction.")
+                        f"σ_iono: {len(_uncovered)} tested PRN(s) without iono "
+                        f"correction ({sorted(_uncovered)}) — keeping the "
+                        f"no-correction σ in the threshold")
+        if _sigmas:
+            sigma_iono = max(_sigmas)
+            sigma_iono_source = "auto_" + iono_status
         else:
-            iono_status = "applied"
-            for prn in sorted(set(e1b_by_prn) & set(e6c_by_prn)):
-                pos = (sat_positions.get(prn) or sat_positions.get(str(prn))
-                       or sat_positions.get(f"E{prn:02d}"))
-                if not pos:
-                    continue
-                try:
-                    info = estimate_iono_delay_e1_m(
-                        gal_coeffs[0], gal_coeffs[1], gal_coeffs[2],
-                        float(receiver_lat), float(receiver_lon), receiver_altitude_m,
-                        float(pos["x"]), float(pos["y"]), float(pos["z"]), epoch)
-                except Exception as exc:
-                    console_log("SatelliteAuthenticator",
-                                f"PRN {prn}: NeQuick iono failed: {exc}")
-                    continue
-                iono_by_prn[prn] = info
-                if info.get("available") and info.get("iono_e1_m") is not None:
-                    iono_e1_delay_by_prn[prn] = float(info["iono_e1_m"])
-                    console_log("SatelliteAuthenticator",
-                                f"PRN {prn}: NeQuick STEC={info.get('stec_tecu'):.1f} TECU "
-                                f"(elev {info.get('elevation_deg'):.1f}°) → I_E1={info['iono_e1_m']:.2f} m → "
-                                f"δI=I_E1·{iono_freq_factor:.3f}={info['iono_e1_m']*iono_freq_factor:.2f} m")
+            sigma_iono_source = "default"
+    else:
+        sigma_iono_source = "default"
 
-    # Per-PRN deterministic δ_E1,E6 (samples). Empty unless NeQuick produced a
-    # value; the loop falls back to the scalar delta_e1_e6_samples otherwise.
+    # Use custom sigma_auth or calculate from components (Eq.24)
+    sigma_auth_override = config.get("sigma_auth_m")
+    # Check for actual value (not empty string or None)
+    if sigma_auth_override is not None and sigma_auth_override != "":
+        sigma_auth = coerce_float(sigma_auth_override, 9.2)
+    else:
+        sigma_auth = calculate_sigma_auth(
+            sigma_hwbrx, sigma_bgd, sigma_iono,
+            sigma_mp_e1, sigma_mp_e6,
+            sigma_noise_e1, sigma_noise_e6
+        )
+
+    gamma_auth = calculate_gamma_auth(sigma_auth, kappa)
+
+    # ── Elevation-aware per-PRN thresholds (γ per satellite) ──────────────────
+    # Multipath grows at low elevation; scaling σ_mp by sin(el_ref)/sin(el)
+    # (capped) gives each PRN an honest, geometry-dependent threshold instead
+    # of one global γ. Satellites below the elevation mask are skipped.
+    # OFF by default (elevation_aware) — enabling changes per-PRN verdict
+    # thresholds, never the measurement itself.
+    elevation_aware = coerce_bool(
+        config.get("elevation_aware", defaults.get("elevation_aware", False)), False)
+    elevation_mask_deg = coerce_float(
+        config.get("elevation_mask_deg", defaults.get("elevation_mask_deg", 0.0)), 0.0)
+    sigma_ref_el_deg = coerce_float(
+        config.get("sigma_ref_elevation_deg",
+                   defaults.get("sigma_ref_elevation_deg", 45.0)), 45.0)
+    elevation_by_prn: Dict[int, float] = {}
+    sigma_auth_by_prn: Dict[int, float] = {}
+    gamma_auth_by_prn: Dict[int, float] = {}
+    if elevation_aware:
+        _sat_pos_el = (ephemerides_data.get("satellite_positions") or {}
+                       ) if isinstance(ephemerides_data, dict) else {}
+        if receiver_lat is not None and receiver_lon is not None and _sat_pos_el:
+            try:
+                from utils.ionosphere import elevation_deg as _elev_fn
+            except Exception:
+                _elev_fn = None
+            if _elev_fn is not None:
+                _sin_ref = math.sin(math.radians(max(sigma_ref_el_deg, 5.0)))
+                # Key on every PRN the auth loop may test: the reference can be
+                # E1-B OR E6-B (auxiliary_mode=E6B disables E1 processing
+                # entirely), so restricting to e1b∩e6c would silently disable
+                # the feature in E6B-reference mode.
+                for _prn in sorted((set(e1b_by_prn) | set(e6b_by_prn))
+                                   & set(e6c_by_prn)):
+                    _p = (_sat_pos_el.get(_prn) or _sat_pos_el.get(str(_prn))
+                          or _sat_pos_el.get(f"E{_prn:02d}"))
+                    if not _p:
+                        continue
+                    try:
+                        _el = _elev_fn(float(receiver_lat), float(receiver_lon),
+                                       receiver_altitude_m,
+                                       float(_p["x"]), float(_p["y"]), float(_p["z"]))
+                    except Exception:
+                        continue
+                    elevation_by_prn[_prn] = _el
+                    _scale = min(_sin_ref / math.sin(math.radians(max(_el, 5.0))), 4.0)
+                    _sigma_i = calculate_sigma_auth(
+                        sigma_hwbrx, sigma_bgd, sigma_iono,
+                        sigma_mp_e1 * _scale, sigma_mp_e6 * _scale,
+                        sigma_noise_e1, sigma_noise_e6)
+                    sigma_auth_by_prn[_prn] = _sigma_i
+                    gamma_auth_by_prn[_prn] = calculate_gamma_auth(_sigma_i, kappa)
+                if gamma_auth_by_prn:
+                    console_log("SatelliteAuthenticator",
+                                "Elevation-aware γ_auth: "
+                                + ", ".join(
+                                    f"PRN{p}={gamma_auth_by_prn[p]:.1f} m "
+                                    f"(el {elevation_by_prn[p]:.0f}°)"
+                                    for p in sorted(gamma_auth_by_prn)))
+
+    # Per-PRN deterministic δ_E1,E6 (samples). Empty unless the iono chain
+    # produced a value; the loop falls back to the scalar delta otherwise.
     delta_e1_e6_samples_by_prn: Dict[int, float] = {}
 
     if auto_calibrate and raw_deltas:
@@ -1724,6 +1976,21 @@ def _run_pipeline_legacy(
             "num_prn_pairs": n,
             "raw_deltas_samples": {str(k): v for k, v in raw_deltas.items()},
             "raw_deltas_meters": {str(k): (v / sample_rate_hz) * SPEED_OF_LIGHT for k, v in raw_deltas.items()},
+            # Iono chain diagnostics (NOT applied in auto mode — the median
+            # already absorbs the mean iono; shown for display/analysis).
+            "iono_correction": iono_correction,
+            "iono_status": iono_status,
+            "iono_by_prn": {
+                str(p): {
+                    "source": info.get("source", "nequick"),
+                    "iono_e1_m": info.get("iono_e1_m"),
+                    "delta_i_e1_e6_m": (info.get("iono_e1_m") * iono_freq_factor
+                                        if info.get("iono_e1_m") is not None else None),
+                    "sigma_iono_e1_m": info.get("sigma_iono_e1_m"),
+                    "elevation_deg": info.get("elevation_deg"),
+                }
+                for p, info in iono_by_prn.items()
+            },
             "note": (
                 f"Auto-calibrated from {n} PRN pair(s). "
                 f"To use as permanent calibration, set receiver_offset_samples={estimated_bias_samples:.4f} in config."
@@ -1742,14 +2009,26 @@ def _run_pipeline_legacy(
                        f"{iono_e1_delay_m*iono_freq_factor:.2f} m → δ_freq={delta_e1_e6_freq_m:.2f} m "
                        f"({delta_freq_samples:+.3f} smp); + HWB_rx={receiver_offset_samples:+.3f} smp")
 
-        # Per-PRN deterministic δ using the NeQuick-G I_E1 of each satellite.
-        for _prn, _i_e1 in iono_e1_delay_by_prn.items():
-            _d_freq_m = bgd_e1_e6_m + _i_e1 * iono_freq_factor
+        # Per-PRN deterministic δ: BGD(E1,E6) from the broadcast .BGD file and
+        # I_E1 from NeQuick-G, each falling back to its manual scalar when the
+        # per-PRN value is missing. BGD-only PRNs are limited to the measured
+        # E1B/E6C pairs to keep the map (and the log) relevant.
+        _per_prn_bgd = set(bgd_meters_by_prn) & set(raw_deltas)
+        for _prn in sorted(set(iono_e1_delay_by_prn) | _per_prn_bgd):
+            _i_e1 = iono_e1_delay_by_prn.get(_prn, iono_e1_delay_m)
+            _bgd = bgd_meters_by_prn.get(_prn, bgd_e1_e6_m)
+            _d_freq_m = _bgd + _i_e1 * iono_freq_factor
             delta_e1_e6_samples_by_prn[_prn] = (
                 receiver_offset_samples + (_d_freq_m / SPEED_OF_LIGHT) * sample_rate_hz)
+        if _per_prn_bgd:
+            console_log("SatelliteAuthenticator",
+                        f"BGD file per-PRN BGD(E1,E6) applied to "
+                        f"{len(_per_prn_bgd)} PRN(s): "
+                        + ", ".join(f"PRN{p}={bgd_meters_by_prn[p]:+.2f} m"
+                                    for p in sorted(_per_prn_bgd)))
         if delta_e1_e6_samples_by_prn:
             console_log("SatelliteAuthenticator",
-                        f"NeQuick-G per-PRN δ_E1,E6 applied to "
+                        f"Per-PRN δ_E1,E6 applied to "
                         f"{len(delta_e1_e6_samples_by_prn)} PRN(s): "
                         + ", ".join(f"PRN{p}={(v/sample_rate_hz)*SPEED_OF_LIGHT:+.2f} m"
                                     for p, v in delta_e1_e6_samples_by_prn.items()))
@@ -1761,6 +2040,11 @@ def _run_pipeline_legacy(
             "hwbrx_samples": receiver_offset_samples,
             "delta_freq_meters": delta_e1_e6_freq_m,
             "bgd_e1_e6_m": bgd_e1_e6_m,
+            "bgd_source": "file" if bgd_meters_by_prn else (
+                "scalar" if abs(bgd_e1_e6_m) > 1e-12 else "none"),
+            "bgd_svids_available": len(bgd_meters_by_prn),
+            "bgd_meters_by_prn": {
+                str(p): bgd_meters_by_prn[p] for p in sorted(_per_prn_bgd)},
             "iono_e1_delay_m": iono_e1_delay_m,
             "iono_freq_factor": iono_freq_factor,
             "iono_correction": iono_correction,
@@ -1769,9 +2053,11 @@ def _run_pipeline_legacy(
             "gal_iono_coeffs_source": gal_coeffs_source,
             "iono_by_prn": {
                 str(p): {
+                    "source": info.get("source", "nequick"),
                     "iono_e1_m": info.get("iono_e1_m"),
                     "delta_i_e1_e6_m": (info.get("iono_e1_m") * iono_freq_factor
                                         if info.get("iono_e1_m") is not None else None),
+                    "sigma_iono_e1_m": info.get("sigma_iono_e1_m"),
                     "stec_tecu": info.get("stec_tecu"),
                     "vtec_tecu": info.get("vtec_tecu"),
                     "elevation_deg": info.get("elevation_deg"),
@@ -1780,8 +2066,10 @@ def _run_pipeline_legacy(
             },
             "note": ("δ_E1,E6 = HWB_rx + BGD + I_E1·(f1²/f6²−1) per Galileo SAS paper "
                      "(Eq.20/24, TAES 2023). HWB_rx via 'receiver_offset_samples'; "
-                     "BGD via 'bgd_e1_e6_m'; E1 iono delay via NeQuick-G (per PRN) or "
-                     "the scalar 'iono_e1_delay_m' fallback.")
+                     "BGD via the broadcast .BGD file (per PRN) or the scalar "
+                     "'bgd_e1_e6_m' fallback; E1 iono delay via the source chain "
+                     "iono_free > maps > nequick (per PRN, see iono_by_prn.source) "
+                     "or the scalar 'iono_e1_delay_m' fallback.")
         }
     
     # Authenticate each PRN that has both E1B and E6C results
@@ -1827,6 +2115,22 @@ def _run_pipeline_legacy(
                        f"PRN {prn}: Skipped - E6C uses public code. Add PRN to svid_encrypted for authentication.")
             continue
 
+        # Elevation mask (only when elevation is known): satellites below the
+        # mask are excluded from the verdict — their multipath/iono errors are
+        # not covered by the error model.
+        _el_prn = elevation_by_prn.get(prn)
+        if (elevation_aware and elevation_mask_deg > 0.0
+                and _el_prn is not None and _el_prn < elevation_mask_deg):
+            skipped_count += 1
+            authentication_results.append({
+                "prn": prn,
+                "authenticated": None,
+                "status": (f"SKIPPED: Below elevation mask "
+                           f"({_el_prn:.1f}° < {elevation_mask_deg:.1f}°)"),
+                "elevation_deg": _el_prn,
+            })
+            continue
+
         # Check signal quality (reference signal + E6C)
         snr_ref = ref.get("snr_output_db", ref.get("snr_db", 0.0))
         snr_e6c = e6c.get("snr_output_db", e6c.get("snr_db", 0.0))
@@ -1839,6 +2143,21 @@ def _run_pipeline_legacy(
                 "prn": prn,
                 "authenticated": None,
                 "status": f"SKIPPED: Low SNR ({ref_name}={snr_ref:.1f}dB, E6C={snr_e6c:.1f}dB < {min_snr_db}dB)",
+                "reference_signal": ref_name,
+                "snr_e1b_db": snr_ref,
+                "snr_e6c_db": snr_e6c,
+            })
+            continue
+
+        # PPSP gate: an SNR estimate on a noise pick can come out inflated, but
+        # the peak-to-secondary-peak ratio cannot — without a real correlation
+        # peak (e.g. ECS not detected) the comparison below would be noise.
+        if ppsp_ref < min_ppsp_db or ppsp_e6c < min_ppsp_db:
+            skipped_count += 1
+            authentication_results.append({
+                "prn": prn,
+                "authenticated": None,
+                "status": f"SKIPPED: Low PPSP ({ref_name}={ppsp_ref:.1f}dB, E6C={ppsp_e6c:.1f}dB < {min_ppsp_db}dB)",
                 "reference_signal": ref_name,
                 "snr_e1b_db": snr_ref,
                 "snr_e6c_db": snr_e6c,
@@ -1863,13 +2182,13 @@ def _run_pipeline_legacy(
             ref_period = None
         delay_e6c = e6c.get("peak_index_interp", e6c.get("peak_index", 0))
 
-        # Perform authentication
+        # Perform authentication (per-PRN elevation-aware threshold when available)
         auth_result = authenticate_measurement(
             code_delay_e1b_samples=delay_ref,
             code_delay_e6c_samples=delay_e6c,
             sample_rate_hz=sample_rate_hz,
-            gamma_auth_m=gamma_auth,
-            sigma_auth_m=sigma_auth,
+            gamma_auth_m=gamma_auth_by_prn.get(prn, gamma_auth),
+            sigma_auth_m=sigma_auth_by_prn.get(prn, sigma_auth),
             kappa=kappa,
             delta_e1_e6_samples=delta_for_test,
             snr_e1b_db=snr_ref,
@@ -1882,13 +2201,25 @@ def _run_pipeline_legacy(
 
         result_dict = auth_result.to_dict()
         result_dict["reference_signal"] = ref_name
+        if _el_prn is not None:
+            result_dict["elevation_deg"] = _el_prn
+        if bgd_meters_by_prn:
+            result_dict["bgd_correction"] = {
+                "applied": ((not use_e6b_ref) and (not auto_calibrate)
+                            and prn in bgd_meters_by_prn
+                            and prn in delta_e1_e6_samples_by_prn),
+                "bgd_e1_e6_m": bgd_meters_by_prn.get(prn),
+                "source": "file",
+            }
         _ii = iono_by_prn.get(prn)
         if _ii is not None:
             _i_e1 = _ii.get("iono_e1_m")
             result_dict["iono_correction"] = {
                 "applied": (not use_e6b_ref) and (prn in delta_e1_e6_samples_by_prn),
+                "source": _ii.get("source", "nequick"),
                 "iono_e1_m": _i_e1,
                 "delta_i_e1_e6_m": (_i_e1 * iono_freq_factor if _i_e1 is not None else None),
+                "sigma_iono_e1_m": _ii.get("sigma_iono_e1_m"),
                 "stec_tecu": _ii.get("stec_tecu"),
                 "vtec_tecu": _ii.get("vtec_tecu"),
                 "elevation_deg": _ii.get("elevation_deg"),
@@ -1944,7 +2275,14 @@ def _run_pipeline_legacy(
         "error_model": {
             "sigma_hwbrx_m": sigma_hwbrx,
             "sigma_bgd_m": sigma_bgd,
+            "sigma_bgd_source": sigma_bgd_source,
             "sigma_iono_e1_m": sigma_iono,
+            "sigma_iono_source": sigma_iono_source,
+            "elevation_aware": elevation_aware,
+            "sigma_ref_elevation_deg": sigma_ref_el_deg if elevation_aware else None,
+            "elevation_mask_deg": elevation_mask_deg if elevation_aware else None,
+            "gamma_auth_by_prn_m": {str(p): round(v, 3)
+                                    for p, v in sorted(gamma_auth_by_prn.items())},
             "sigma_mp_e1_m": sigma_mp_e1,
             "sigma_mp_e6_m": sigma_mp_e6,
             "sigma_noise_e1_m": sigma_noise_e1,
@@ -2010,7 +2348,7 @@ def run_pipeline(
     logger=print,
 ) -> Dict[str, Any]:
     """Schema-driven entry point.
-    consumes: correlation_results
+    consumes: correlation_results, ephemerides_data, bgd_meters
     produces: authentication_results
     artifacts: plot (auto_open)
     """
@@ -2022,7 +2360,7 @@ def run_pipeline(
     if g.get("auxiliary_mode") and "auxiliary_mode" not in cfg:
         cfg["auxiliary_mode"] = g.get("auxiliary_mode")
 
-    # ── Inputs for the NeQuick-G ionospheric correction ──────────────────────
+    # ── Inputs for the ionospheric correction chain ──────────────────────────
     # Receiver position (lat/lon from the snapshot filename; alt from config),
     # measurement epoch and the broadcast ephemerides (satellite positions +
     # GAL iono coeffs) feed the per-PRN δI = I_E1·(f1²/f6²−1) compensation.
@@ -2046,6 +2384,19 @@ def run_pipeline(
             epoch_dt = _dt(_rf)
     except Exception:
         pass
+    # Fallback: the user-declared estimated receiver position (ConfigInit
+    # globals) when the snapshot filename carries no coordinates.
+    if (rx_lat is None or rx_lon is None) and g.get("estimated_position_enabled"):
+        try:
+            rx_lat = float(g.get("estimated_latitude_deg"))
+            rx_lon = float(g.get("estimated_longitude_deg"))
+            if "receiver_altitude_m" not in cfg and g.get("estimated_altitude_m") is not None:
+                cfg["receiver_altitude_m"] = float(g.get("estimated_altitude_m"))
+        except (TypeError, ValueError):
+            rx_lat = rx_lon = None
+    # Elevation mask from ConfigInit globals (used by elevation_aware mode).
+    if "elevation_mask_deg" not in cfg and g.get("elevation_mask_deg") is not None:
+        cfg["elevation_mask_deg"] = g.get("elevation_mask_deg")
 
     raw = _run_pipeline_legacy(
         config=cfg,
@@ -2054,6 +2405,7 @@ def run_pipeline(
         receiver_lat=rx_lat,
         receiver_lon=rx_lon,
         epoch=epoch_dt,
+        bgd_meters=inputs.get("bgd_meters"),
     )
     # Auto-open the code-delay comparison HTML (embeds the publication PDF) when
     # available — that is the figure the user evaluates; fall back to the plotly

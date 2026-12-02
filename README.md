@@ -7,7 +7,7 @@ The implementation follows the Galileo SAS Receiver Guidelines: cryptographic ma
 
 The default time synchronization assumes a recorded snapshot where the IQ timestamp is known with sub-millisecond accuracy; for live snapshots the receiver clock is disciplined with NTP at acquisition time. For a discussion of the underlying signal model, see the Galileo SAS specification and the Galileo OSNMA Receiver Guidelines.
 
-Version: **1.1**
+Version: **1.2**
 
 Supports Python 3.10, 3.11 and 3.12. Tested on Linux and Windows.
 
@@ -116,6 +116,26 @@ apply_pipeline_config(cfg)
 # Drive the executor (see utils/executor.py) or run blocks individually.
 ```
 
+Site / deployment configuration
+---
+
+Everything that depends on **where** the platform runs — not on the algorithm —
+is resolved by `utils/site.py` from a single optional file, so moving the
+receiver to another location requires **no code edits**:
+
+1. Environment variables `SASLIB_<KEY>` (highest priority, e.g. `SASLIB_DATASET_NAME`)
+2. `site_config.json` at the repo root (copy `site_config.example.json`)
+3. Built-in fallbacks (the current UAB deployment values)
+
+Keys: `dataset_name` (default `data/<name>` + `results/<name>` roots),
+`reference_latitude/longitude/altitude_m` (fallback receiver location when
+neither the module config nor the snapshot filename provides one),
+`bladerf_api_base_url` (Blade_UI recording station, used when
+`SnapshotRecording.api_base_url` is empty), `sas_server_base_url`, `ssh_jump_host`, `recs_capable_prns` (explicit override
+only; by default the RECS-capable set is `ConfigInit.svid_encrypted`, the single
+list of encrypted PRNs). Per-run inputs (RF paths, PRNs, RECS/TESLA sources)
+stay in the pipeline configs.
+
 Pipeline
 ===
 
@@ -175,6 +195,8 @@ The most relevant parameters at the user level are:
   * `SignalCorrelation.doppler_min_hz`, `doppler_max_hz`, `doppler_step_hz`: coarse Doppler search range and grid.
   * `UncertaintyModule.satellite_clock_uncertainty_ms`, `receiver_clock_uncertainty_ms`, `propagation_uncertainty_ms`: per-component code-phase uncertainty (combined into `total_uncertainty_ms`).
   * `SatelliteAuthenticator.kappa`, `confidence_level_percent`: authentication threshold parameters.
+  * `PVTComputation.pvt_satellite_policy`: which E1-B measurements enter the snapshot PVT — `all`, `authenticated_first` (SAS-authenticated PRNs carry the solution; public PRNs, never a failed one, are added by elevation only until `min_satellites`), `authenticated_only` or `manual` (`pvt_prn_list`). `min_elevation_deg` applies to every policy; the I/NAV health word is decoded per signal (only the E1-B bits reject a satellite).
+  * `PVTComputation.apl_enabled`, `apl_pfa`, `apl_e6_source`, `apl_min_elevation_deg`: Authentication Protection Level (Ramírez 2026, `utils/apl.py`): WLS covariance of the E1 solution, a second solution on the E6 code phases (`auto` = E6-C/ECS when ≥4 are available, else public E6-B, never mixed), PL_SAS, the E1–E6 bias d_SAS, APL_SAS = PL_SAS + d_SAS and the position-level verdict (d_SAS < PL_SAS). Drawn as a green/red circle on the PVT map (CARTO tiles).
 
 Logging
 ---
@@ -183,6 +205,7 @@ Each block logs through the shared `console_log` helper, which routes both to th
 
   * `execution.json` — the full pipeline configuration used for the run.
   * `plots/` — correlation HTML / PNG plots produced by the SignalCorrelation block.
+  * `correlation_results.json` — the per-PRN measurements (Doppler, interpolated peak, PPSP, C/N0 per band) so the PVT/APL can be re-run offline: `python scripts/run_pvt_offline.py <run_id> [--rinex FILE]`.
   * Per-block intermediate artifacts (decrypted ECS, parsed unitary RECS files, etc.).
 
 The authentication result for each PRN is written to `results/authentication/authentication_<timestamp>.json`.

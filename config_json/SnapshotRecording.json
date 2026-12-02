@@ -1,9 +1,6 @@
 {
   "manual_mode": true,
   "manual_snapshot_path": "",
-  "api_base_url": "https://158.109.77.12:5173",
-  "api_username": "",
-  "api_password": "",
   "frequency_e6": 1278750000,
   "frequency_e1": 1575420000,
   "sample_rate": 20000000,
@@ -17,5 +14,5 @@
   "snapshot_id": "",
   "set_id": "a1",
   "info_tag": "opensky",
-  "output_dir": "data/datasetION/Snapshots_IQ"
+  "output_dir": ""
 }

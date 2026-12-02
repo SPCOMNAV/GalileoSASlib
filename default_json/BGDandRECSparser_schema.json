@@ -1,11 +1,13 @@
 {
   "block_name": "BGD and RECS Parser",
-  "description": "Parses aggregated RECS (.bin) files into individual unitary RECS (.RCS) files, splitting the concatenated payload based on NChip (Table 9) and assigning GST timestamps to each RECS using RTBA spacing.",
+  "description": "Parses aggregated RECS (.bin) files into individual unitary RECS (.RCS) files, splitting the concatenated payload based on NChip (Table 9) and assigning GST timestamps to each RECS using RTBA spacing. Also parses .BGD files (bundled in the RECS TAR) into a per-SVID BGD(E1,E6) map for the authenticator.",
   "consumes": [
-    "recs_files"
+    "recs_files",
+    "bgd_files"
   ],
   "produces": [
-    "parsed_recs_files"
+    "parsed_recs_files",
+    "bgd_meters"
   ],
   "artifacts": {},
   "execution": {

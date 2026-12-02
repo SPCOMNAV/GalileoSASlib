@@ -1,17 +1,16 @@
 # Galileo SASlib - Python dependencies
-# Requires Python >= 3.11 (matplotlib 3.11); the June 2026 results used Python 3.12.
+# Tested on Python 3.10, 3.11 and 3.12 (Linux and Windows).
 #
 # Quick install:  pip install -r requirements.txt
 #
-# Pinned to the versions used for the June 2026 results of the ION GNSS+ 2026 paper
-# (with these versions the figures are reproduced exactly); relax to ">=" if
-# you need newer wheels.
+# Pinned to the versions used for the validated results; relax to ">=" if you
+# need newer wheels.
 
 # --- Core signal processing ---
-numpy==1.26.4
-scipy==1.13.1
-matplotlib==3.11.0
-requests==2.34.2
+numpy==2.3.5
+scipy==1.17.1
+matplotlib==3.10.7
+requests==2.32.5
 pycryptodome==3.23.0          # AES backend (default). Alternative: cryptography (install only one)
 
 # --- Graphical interface (python SASgraphicInterface.py) ---
@@ -35,6 +34,9 @@ paramiko==5.0.0               # SSH tunnel used by BGDandRECSdownloader
 # skyfield                    # TLE-based skyplot (utils/skyplot.py)
 # tikzplotly                  # export Plotly figures to TikZ/LaTeX .tex (SatelliteAuthenticator)
 # nequick                     # per-PRN NeQuick-G ionospheric correction
-#                             #   (SatelliteAuthenticator.iono_correction = "nequick"; compiled
+#                             #   (SatelliteAuthenticator.iono_correction = "nequick"/"auto"; compiled
 #                             #    JRC binding, may require numpy < 2; otherwise the authenticator
 #                             #    falls back to a scalar ionospheric model)
+# unlzw3                      # decompress .Z (LZW) IONEX TEC maps from chapman.upc.es
+#                             #   (SatelliteAuthenticator.iono_correction = "maps"/"auto"; without it
+#                             #    utils/ionex.py falls back to the system gzip, then to NeQuick-G)

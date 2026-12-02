@@ -243,53 +243,45 @@ def build_unitary_header(
 
 ############################################## BGD FILE PARSING ##############################################
 
-# ── BGD file format (Galileo SAS specification) ─────────────────────────────────
+# ── BGD file format (ACAS spec v1.2, validated against real GSCX files) ────────
 #
-# The .BGD file from gsc-europa.eu contains per-satellite BGD(E1,E6) values.
-# This is the Broadcast Group Delay between E1 and E6 signal paths, which is
-# a satellite-specific hardware bias that must be corrected BEFORE the Galileo SAS
-# authentication test (Eq. 14 of the TAES 2023 paper).
+# The .BGD file carries per-satellite BGD(E1,E6) values: the satellite hardware
+# group delay between the E1 and E6 signal paths, a deterministic bias that must
+# be corrected BEFORE the Galileo SAS authentication test (Eq. 14, TAES 2023).
+# Since jul-2026 the SAS server bundles it inside the RECS TAR.
 #
-# File structure (191 bytes typical):
-#   Bytes  0- 3: Provider        (4 ASCII chars, e.g. "GSCX")
-#   Byte      4: IntV            (Interface Version, e.g. 1)
-#   Bytes  5-15: Header fields   (WN, TOW, validity, etc.)
-#   Bytes 16-35: Satellite mask  (160 bits, MSB-first — 1 = SVID has valid BGD)
-#   Bytes 36-71: Reserved/filler (36 bytes of 0x12)
-#   Bytes 72+  : BGD data        (LE int16 per SVID, scale = 2^-32 seconds)
+# File structure:
+#   Bytes  0- 3: Provider       (4 ASCII chars, e.g. "GSCX")
+#   Byte      4: IntV           (Interface Version)
+#   Bytes  5-12: Timing fields  (validity start/period; not needed here)
+#   Bytes 13-17: BVI (4 bits) + satellite mask (36 bits, MSB = SVID 1)
+#   Bytes 18-72: Reserved/filler
+#   Bytes 73-74: HeaderLength   (uint16 big-endian, = 75)
+#   Bytes 75+  : BGD data       — COMPACT: one int16 big-endian per SVID *in the
+#                mask*, scale 0.02 m. The body may contain several consecutive
+#                blocks of len(mask) values (validity sub-periods); files seen
+#                so far repeat the same block.
 #
-# The BGD data block contains 30 values indexed directly by SVID (1-30).
-# SVID N is at position (N-1) in the data array.
-# The satellite mask indicates which SVIDs have VALID data; non-masked
-# SVIDs may contain stale values and should be treated as unavailable.
-#
-# Conversion:  BGD_meters = raw_value × 2^-32 × c
-#   where c = 299792458 m/s (speed of light)
-#
-# Example: raw=192 → 192 × 2^-32 × c = 13.40 m
+# int16 encoding — both variants exist in the wild, so it is auto-detected:
+#   * two's complement  (server files since jul-2026: values hug 0x0000)
+#   * offset-binary     (2024 files: values hug 0x8000; m = (u16 − 32768)·0.02)
 # ─────────────────────────────────────────────────────────────────────────
 
-# BGD file constants
-BGD_HEADER_SIZE = 72            # Header + mask + filler
-BGD_SCALE_FACTOR = 2 ** -32     # Seconds per LSB (Galileo ICD convention)
-BGD_MAX_SVIDS = 30              # Maximum SVIDs in data block
-BGD_SPEED_OF_LIGHT = 299792458.0  # m/s
+BGD_HEADER_SIZE = 75            # Fallback when the HeaderLength field is absurd
+BGD_HEADER_LEN_OFFSET = 73      # uint16 BE HeaderLength field
+BGD_MASK_OFFSET = 13            # BVI nibble + 36-bit SVID mask
+BGD_SCALE_M = 0.02              # Meters per LSB
+BGD_MASK_BITS = 36              # SVIDs 1..36
 
 BGDValue = NamedTuple("BGDValue", [
     ("svid", int),
     ("raw", int),
-    ("seconds", float),
     ("meters", float),
-    ("valid", bool),
 ])
 
 
 def parse_bgd_file(source: Path) -> Dict[str, Any]:
     """Parse a Galileo SAS .BGD file to extract per-satellite BGD(E1,E6) values.
-
-    The BGD(E1,E6) is the satellite hardware group delay between the E1 and E6
-    signal paths. It must be applied as a deterministic correction (Eq. 14)
-    before the Galileo SAS authentication test, NOT just modeled as uncertainty.
 
     Args:
         source: Path to the .BGD file.
@@ -299,10 +291,14 @@ def parse_bgd_file(source: Path) -> Dict[str, Any]:
             - ``source_path``: Original file path.
             - ``provider``: 4-char provider string (e.g. "GSCX").
             - ``interface_version``: IntV byte.
-            - ``satellite_mask``: List of SVIDs with valid BGD data.
-            - ``bgd_values``: Dict mapping SVID (int) → BGDValue namedtuple.
-            - ``bgd_meters``: Dict mapping SVID (int) → BGD in meters (float).
-                              Only includes SVIDs present in the satellite mask.
+            - ``bvi``: BGD Validity Indicator nibble.
+            - ``header_length``: Header length actually used (bytes).
+            - ``satellite_mask``: List of SVIDs present in the mask.
+            - ``encoding``: "twos_complement" or "offset_binary" (auto-detected).
+            - ``n_blocks``: Number of value blocks found in the body.
+            - ``blocks_identical``: True when every block repeats the first one.
+            - ``bgd_meters``: Dict mapping SVID (int) → BGD(E1,E6) in meters,
+                              taken from the first block.
 
     Raises:
         ParseError: If the file is too small or has an invalid format.
@@ -315,58 +311,82 @@ def parse_bgd_file(source: Path) -> Dict[str, Any]:
             f"BGD file too small: {len(raw)} bytes (need ≥{BGD_HEADER_SIZE + 2})"
         )
 
-    # ── Parse header ────────────────────────────────────────────────────
+    # ── Header ──────────────────────────────────────────────────────────
     provider = raw[0:4].decode("ascii", errors="replace")
     intv = raw[4]
+    header_length = struct.unpack_from(">H", raw, BGD_HEADER_LEN_OFFSET)[0]
+    if not (BGD_MASK_OFFSET + 5 <= header_length <= len(raw) - 2):
+        _debug(f"  Implausible HeaderLength={header_length}, "
+               f"falling back to {BGD_HEADER_SIZE}")
+        header_length = BGD_HEADER_SIZE
 
-    # ── Parse satellite mask (bytes 16-35, 160 bits, MSB-first) ─────────
-    mask_bytes = raw[16:36]
-    svids_in_mask: List[int] = []
-    for byte_idx, byte_val in enumerate(mask_bytes):
-        for bit_idx in range(8):
-            if byte_val & (0x80 >> bit_idx):
-                svid = byte_idx * 8 + bit_idx + 1
-                if svid <= BGD_MAX_SVIDS:
-                    svids_in_mask.append(svid)
+    # ── Satellite mask: BVI (4 bits) + 36 bits, MSB = SVID 1 ────────────
+    bvi = raw[BGD_MASK_OFFSET] >> 4
+    bitstream = ((raw[BGD_MASK_OFFSET] & 0x0F) << 32) | int.from_bytes(
+        raw[BGD_MASK_OFFSET + 1:BGD_MASK_OFFSET + 5], "big")
+    svids_in_mask: List[int] = [
+        i + 1 for i in range(BGD_MASK_BITS)
+        if (bitstream >> (BGD_MASK_BITS - 1 - i)) & 1
+    ]
+    if not svids_in_mask:
+        raise ParseError("BGD satellite mask is empty")
 
-    _debug(f"  Provider={provider}, IntV={intv}, "
-           f"SVIDs in mask: {svids_in_mask} ({len(svids_in_mask)} total)")
+    _debug(f"  Provider={provider}, IntV={intv}, BVI={bvi}, "
+           f"SVIDs in mask ({len(svids_in_mask)}): {svids_in_mask}")
 
-    # ── Parse BGD data (LE int16 per SVID, indexed directly 1-30) ───────
-    data_start = BGD_HEADER_SIZE
-    n_values = min(BGD_MAX_SVIDS, (len(raw) - data_start) // 2)
-
-    bgd_values: Dict[int, BGDValue] = {}
-    bgd_meters: Dict[int, float] = {}
-
-    for idx in range(n_values):
-        offset = data_start + idx * 2
-        raw_val = struct.unpack_from("<h", raw, offset)[0]
-        svid = idx + 1
-        bgd_sec = raw_val * BGD_SCALE_FACTOR
-        bgd_m = bgd_sec * BGD_SPEED_OF_LIGHT
-        is_valid = svid in svids_in_mask
-
-        val = BGDValue(
-            svid=svid,
-            raw=raw_val,
-            seconds=bgd_sec,
-            meters=bgd_m,
-            valid=is_valid,
+    # ── Body: N blocks of one int16 BE per masked SVID ──────────────────
+    body = raw[header_length:]
+    block_bytes = 2 * len(svids_in_mask)
+    n_blocks = len(body) // block_bytes
+    if n_blocks == 0:
+        raise ParseError(
+            f"BGD body too small: {len(body)} bytes for "
+            f"{len(svids_in_mask)} masked SVIDs (need {block_bytes})"
         )
-        bgd_values[svid] = val
+    if len(body) % block_bytes:
+        _debug(f"  Warning: {len(body) % block_bytes} trailing byte(s) ignored")
 
-        if is_valid:
-            bgd_meters[svid] = bgd_m
-            _debug(f"  SVID {svid:2d}: raw={raw_val:+6d}, "
-                   f"BGD(E1,E6)={bgd_m:+8.2f} m  ({bgd_sec*1e9:+.2f} ns)")
+    # Encoding auto-detection: decode both ways and keep the physically
+    # plausible one. BGDs are metre-level, and the wrong decoding lands near
+    # ±655 m because each variant's raw values hug the opposite end of the
+    # uint16 range (offset-binary ≈ 0x8000, two's complement ≈ 0x0000).
+    u16_all = [struct.unpack_from(">H", body, i * 2)[0]
+               for i in range(n_blocks * len(svids_in_mask))]
+    _mean_ob = sum(abs(u - 32768) for u in u16_all) / len(u16_all)
+    _mean_tc = sum(abs(u - 65536 if u >= 32768 else u) for u in u16_all) / len(u16_all)
+    offset_binary = _mean_ob < _mean_tc
+    encoding = "offset_binary" if offset_binary else "twos_complement"
+
+    blocks: List[Dict[int, float]] = []
+    for b in range(n_blocks):
+        block: Dict[int, float] = {}
+        for i, svid in enumerate(svids_in_mask):
+            u16 = u16_all[b * len(svids_in_mask) + i]
+            if offset_binary:
+                raw_val = u16 - 32768
+            else:
+                raw_val = u16 - 65536 if u16 >= 32768 else u16
+            block[svid] = raw_val * BGD_SCALE_M
+        blocks.append(block)
+
+    blocks_identical = all(b == blocks[0] for b in blocks[1:])
+    bgd_meters = blocks[0]
+
+    _debug(f"  Encoding={encoding}, {n_blocks} block(s)"
+           + ("" if blocks_identical else " (blocks DIFFER — using the first)"))
+    for svid, bgd_m in bgd_meters.items():
+        _debug(f"  SVID {svid:2d}: BGD(E1,E6) = {bgd_m:+6.2f} m")
 
     return {
         "source_path": str(source),
         "provider": provider,
         "interface_version": intv,
+        "bvi": bvi,
+        "header_length": header_length,
         "satellite_mask": svids_in_mask,
-        "bgd_values": bgd_values,
+        "encoding": encoding,
+        "n_blocks": n_blocks,
+        "blocks_identical": blocks_identical,
         "bgd_meters": bgd_meters,
     }
 
@@ -665,6 +685,7 @@ def _run_pipeline_legacy(
     recs_enabled: bool = True,
     bgd_enabled: bool = True,
     recs_files: Optional[List[str]] = None,
+    bgd_files: Optional[List[str]] = None,
     logger=None,
     **kwargs,
 ) -> Dict[str, Any]:
@@ -776,11 +797,34 @@ def _run_pipeline_legacy(
         ctx = get_execution_context()
         ctx.set("parsed_recs_files", all_unitary_paths)
 
-    # ── BGD parsing (only if enabled) ───────────────────────────────────
-    bgd_results: List[str] = []
-    if bgd_enabled:
-        bgd_paths = config_map.get("bgd_files", [])
-        bgd_results = [str(path) for path in bgd_paths] if bgd_paths else []
+    # ── BGD parsing ─────────────────────────────────────────────────────
+    # BGD files arrive from the downloader (bundled in the RECS TAR) or from
+    # this block's own config; parse whatever is available — the per-SVID
+    # BGD(E1,E6) map feeds the deterministic correction in the authenticator.
+    bgd_candidates = list(bgd_files or config_map.get("bgd_files") or [])
+    bgd_results: List[Dict[str, Any]] = []
+    bgd_meters_all: Dict[int, float] = {}
+
+    for item in bgd_candidates:
+        path = Path(str(item))
+        if not path.is_absolute():
+            path = (BASE_DIR / path).resolve()
+        if not path.exists():
+            _log(f"BGD file not found, skipping: {path}")
+            continue
+        try:
+            parsed = parse_bgd_file(path)
+        except (ParseError, OSError) as exc:
+            # A bad BGD file must not kill the run — the authenticator
+            # falls back to the scalar bgd_e1_e6_m correction.
+            _log(f"ERROR parsing BGD '{path.name}': {exc}")
+            continue
+        bgd_results.append(parsed)
+        bgd_meters_all.update(parsed.get("bgd_meters") or {})
+
+    if bgd_candidates:
+        _log(f"BGD: {len(bgd_results)}/{len(bgd_candidates)} file(s) parsed → "
+             f"{len(bgd_meters_all)} SVID(s) with BGD(E1,E6)")
 
     total_unitary = sum(r.get("n_recs", 1) for r in recs_results)
     _log(
@@ -791,7 +835,9 @@ def _run_pipeline_legacy(
     return {
         "recs": recs_results,
         "parsed_recs_files": all_unitary_paths,
-        "bgd_parsed_files": bgd_results,
+        "bgd": bgd_results,
+        "bgd_parsed_files": [r["source_path"] for r in bgd_results],
+        "bgd_meters": bgd_meters_all,
         "output_directory": str(output_dir_path) if output_dir_path else None,
     }
 
@@ -803,8 +849,8 @@ def run_pipeline(
     logger=print,
 ) -> Dict[str, Any]:
     """Schema-driven entry point.
-    consumes: recs_files (svid_encrypted/bgd_file_enabled come from globals)
-    produces: parsed_recs_files
+    consumes: recs_files, bgd_files (svid_encrypted comes from globals)
+    produces: parsed_recs_files, bgd_meters
     """
     inputs = dict(inputs or {})
     g = dict(globals or {})
@@ -812,18 +858,20 @@ def run_pipeline(
     raw = _run_pipeline_legacy(
         config=config,
         recs_enabled=bool(svid_encrypted),
-        bgd_enabled=bool(g.get("bgd_file_enabled")),
         recs_files=inputs.get("recs_files"),
+        bgd_files=inputs.get("bgd_files"),
         logger=logger,
     )
     return {
         "outputs": {
             "parsed_recs_files": list(raw.get("parsed_recs_files") or []),
+            "bgd_meters": dict(raw.get("bgd_meters") or {}),
         },
         "summary": {
             "aggregated_count": len(raw.get("recs", [])),
             "unitary_count": len(raw.get("parsed_recs_files") or []),
             "bgd_count": len(raw.get("bgd_parsed_files") or []),
+            "bgd_svids": len(raw.get("bgd_meters") or {}),
         },
         "data": raw,
     }
@@ -856,6 +904,7 @@ __all__ = [
     "save_config",
     "run_pipeline",
     "run_pipeline_from_json",
+    "parse_bgd_file",
     "parse_recs_file_to_binary",
     "parse_aggregated_recs",
     "parse_online_recs_file",

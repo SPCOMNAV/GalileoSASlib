@@ -8,7 +8,9 @@ Main entry point: run_pipeline()
 """
 from __future__ import annotations
 
+import json
 import math
+import time as _time
 from pathlib import Path
 from typing import Any, Dict, Mapping, Optional
 
@@ -239,6 +241,10 @@ def _run_pipeline_legacy(
     # actually correlates (see _select_ecs_candidate). Empty/single → legacy path.
     ecs_candidates = inputs.get("ecs_candidates") or []
     total_uncertainty_ms = inputs.get("total_uncertainty_ms")
+    # Midpoint of the propagation-delay bound (UncertaintyModule geometry
+    # mode): centers the ACAS window on where the ECS can physically appear.
+    tau_mid_ms = inputs.get("tau_mid_ms")
+    predicted_tau_ms = inputs.get("predicted_tau_ms") or {}   # per-PRN, from ephemerides
     # Per-PRN range rate (m/s) predicted from the broadcast ephemeris
     # (EphemeridesManagement). Used to centre a narrow Doppler search window.
     predicted_range_rate_mps = inputs.get("predicted_range_rate_mps") or {}
@@ -246,6 +252,11 @@ def _run_pipeline_legacy(
     # filename-derived value (unreliable if the recorder clock was unsynced).
     _gst0 = float(g.get("gst_start_time_sec") or 0)
     snapshot_gst_sec = _gst0 if _gst0 > 0 else inputs.get("snapshot_gst_sec")
+    # Manual GST overrides are typically SWEEP-CALIBRATED (tuned until the
+    # correlation aligns), so they already absorb the propagation delay —
+    # adding τ_mid on top would shift the ACAS window off the peak. Only the
+    # live path (GST from the snapshot timestamp) gets the τ_mid centering.
+    gst_is_calibrated_override = _gst0 > 0
     # Snapshot paths: live (consumes) > ConfigInit (globals) > config alias.
     snapshot_path_e6 = _first(
         inputs.get("snapshot_path_e6"),
@@ -317,7 +328,7 @@ def _run_pipeline_legacy(
     # "auto" or empty string means the pipeline already resolved it to the
     # almanac-visible PRN list; if it somehow arrives here unresolved, fall
     # back to config or a sensible default.
-    prn_list_raw = prn_list if prn_list else data.get("prn_list", "14")
+    prn_list_raw = prn_list if prn_list else data.get("prn_list", "auto")
     if isinstance(prn_list_raw, str):
         cleaned = prn_list_raw.strip()
         if cleaned.lower() == "auto" or cleaned == "":
@@ -329,7 +340,11 @@ def _run_pipeline_legacy(
     elif isinstance(prn_list_raw, list):
         prns = [int(p) for p in prn_list_raw]
     else:
-        prns = [14]
+        # No usable PRN list at all — search the whole constellation rather
+        # than assuming any particular satellite.
+        _debug(f"prn_list has unexpected type {type(prn_list_raw).__name__}; "
+               f"using all Galileo PRNs")
+        prns = list(range(1, 37))
     _debug(f"PRN list ({len(prns)} sats): {prns}")
     
     # Parse PRNs with ECS (only these will have E6C correlation)
@@ -347,12 +362,26 @@ def _run_pipeline_legacy(
     # view. If an encrypted PRN IS in the broadcast ephemeris (present in
     # predicted_range_rate_mps → its orbit is known, e.g. augmented from IGS),
     # add it to the search list so it gets correlated/authenticated.
+    # Encrypted PRNs are added regardless of the almanac (the eccentric ones
+    # are missing from it); when the ephemerides block ran first it publishes
+    # their predicted elevation, so the ones below the elevation mask are
+    # skipped instead of correlating every ECS candidate for nothing.
+    _pred_el = inputs.get("predicted_elevation_deg") or {}
+    _el_mask = float(g.get("elevation_mask_deg", 0.0) or 0.0)
     for _ep in prns_with_ecs:
+        _el = _pred_el.get(_ep, _pred_el.get(str(_ep)))
+        if _el is not None and _el < _el_mask:
+            _debug(f"PRN {_ep}: encrypted but predicted elevation {_el:.1f}° < mask "
+                   f"{_el_mask:.0f}° → not searched this pass")
+            if _ep in prns:
+                prns.remove(_ep)
+            continue
         if _ep not in prns:
             prns.append(_ep)
-            _debug(f"PRN {_ep}: encrypted → FORCE-added to search list "
-                   f"(hardcoded; no almanac/ephemeris/elevation gating — the "
-                   f"eccentric E14/E18 are visible but missing from both)")
+            _debug(f"PRN {_ep}: encrypted → added to search list"
+                   + (f" (predicted elevation {_el:.1f}°)" if _el is not None
+                      else " (no elevation available: almanac lacks it and ephemerides not yet run)"))
+    prns_with_ecs = [p for p in prns_with_ecs if p in prns]
 
     # Validate that every encrypted PRN is also in the search list. The main
     # loop below iterates over `prns` only, so an encrypted PRN missing from it
@@ -507,7 +536,21 @@ def _run_pipeline_legacy(
     # noise peak as a valid result. Until per-SVID ECS transport exists, restrict
     # the ECS to its owner PRN (best-effort from ecs_path, else the first
     # encrypted PRN) and fall the rest back to the public code.
-    if ecs_chips is not None and len(prns_with_ecs) > 1:
+    # Per-SVID ECS transport: RECSDecryption tags every candidate with its
+    # PRN. When that is available the single-ECS guard below is not needed.
+    _ecs_by_prn = {}
+    for _c in ecs_candidates:
+        if _c.get("prn") is not None:
+            _ecs_by_prn.setdefault(int(_c["prn"]), []).append(_c)
+    if _ecs_by_prn:
+        _missing_ecs = [p for p in prns_with_ecs if p not in _ecs_by_prn]
+        if _missing_ecs:
+            _debug(f"No ECS decrypted for encrypted PRN(s) {_missing_ecs} (no RECS / key for "
+                   f"their epoch): they fall back to the public code, not authenticated")
+        prns_with_ecs = [p for p in prns_with_ecs if p in _ecs_by_prn]
+        _debug(f"Per-PRN ECS available for {prns_with_ecs} "
+               f"({ {p: len(v) for p, v in _ecs_by_prn.items()} } candidates)")
+    if ecs_chips is not None and len(prns_with_ecs) > 1 and not _ecs_by_prn:
         ecs_svid = None
         if ecs_file:
             _tokens = {int(t) for t in Path(str(ecs_file)).stem.split("_") if t.isdigit()}
@@ -531,7 +574,9 @@ def _run_pipeline_legacy(
     results_e6c = []
     correlation_profiles = {}  # Store power profiles for plotting
     
+    _t_e6_stage = _time.perf_counter()
     for prn in prns:
+        _t_prn = _time.perf_counter()
         _debug(f"Processing PRN {prn} (E6B/E6C PRN {prn})")
         
         # ─────────────────────────────────────────────────────────────────
@@ -626,12 +671,18 @@ def _run_pipeline_legacy(
             snr_output_db_e6b = 10.0 * math.log10(snr_like_e6b) if snr_like_e6b > 0 else float("-inf")
 
             # C/N0 estimation using Gonzalo-Salcedo method
+            # caf_peak_complex_e6b comes from caf_coh, which perform_acquisition
+            # resets every PDI block — so it is the peak of ONE coherent block,
+            # NOT the ni_periods_e6-block NPDI sum. The estimator must therefore
+            # be told ni=1; passing ni_periods_e6 biased C/N0 low by
+            # ~10·log10(ni) (−13 dB for ni=20) and drove weak peaks to −inf
+            # ("—" in the monitor). Same bug as the E1-B / E6-C paths.
             nscode_e6b = int(fs_hz / E6_CHIP_RATE_HZ * E6_CODE_LENGTH_CHIPS)
             cn0_dbhz_e6b = estimate_cn0_gonzalo_salcedo(
                 signal_rx=iq_full,
                 caf_peak_complex=caf_peak_complex_e6b,
                 nscode=nscode_e6b,
-                nc=nc_coherent_e6, ni=ni_periods_e6, fs_hz=fs_hz,
+                nc=nc_coherent_e6, ni=1, fs_hz=fs_hz,
                 t_int_ref_ms=1.0
             )
 
@@ -679,14 +730,27 @@ def _run_pipeline_legacy(
             ecs_chips_eff = ecs_chips
             gst_recs_start_eff = gst_recs_start_s
             _sel_doppler = None
-            if prn in prns_with_ecs and len(ecs_candidates) > 1:
+            # This PRN's own candidates when the decryption tagged them by PRN,
+            # else the legacy (single-satellite) candidate list.
+            _cands = _ecs_by_prn.get(prn, []) if _ecs_by_prn else ecs_candidates
+            if prn in prns_with_ecs and _ecs_by_prn and len(_cands) == 1:
+                _c0 = _cands[0]
+                try:
+                    ecs_chips_eff = load_ecs_from_hex(_c0["ecs_hex"])
+                    gst_recs_start_eff = _c0.get("gst_recs_start_s")
+                except Exception as _e_ecs:
+                    _debug(f"  E6C PRN {prn}: could not load its ECS ({_e_ecs})")
+                    ecs_chips_eff = None
+            elif prn in prns_with_ecs and len(_cands) > 1:
                 _seed = results_e6b[-1].get("best_doppler_hz", 0.0) if results_e6b else 0.0
                 _chips_sel, _gst_sel, _off_sel, _ppsp_sel, _dopp_sel = _select_ecs_candidate(
-                    iq_full, ecs_candidates, _seed, fs_hz, prn, _debug)
+                    iq_full, _cands, _seed, fs_hz, prn, _debug)
                 if _chips_sel is not None:
                     ecs_chips_eff = _chips_sel
                     gst_recs_start_eff = _gst_sel
                     _sel_doppler = _dopp_sel  # precise ECS Doppler from the selection
+                elif _ecs_by_prn:
+                    ecs_chips_eff = None   # none of ITS candidates correlated
 
             # Determine which code to use for E6C correlation
             if prn in prns_with_ecs and ecs_chips_eff is not None:
@@ -714,9 +778,14 @@ def _run_pipeline_legacy(
             doppler_e6c = _sel_doppler if _sel_doppler is not None else e6b_result.get("best_doppler_hz", 0.0)
 
             # ACAS code-phase assist (E6C only): predicted position is
-            # relative to the loaded IQ, so subtract start_sample.
+            # relative to the loaded IQ, so subtract start_sample. The
+            # UncertaintyModule's tau_mid_ms (midpoint of the propagation-
+            # delay bound for the orbit class) centers the window: without it
+            # the time-only prediction is systematically EARLY by the full
+            # propagation delay (57-106 ms for E14/E18).
             cp_est_e6c = 0
             ns_acq_e6c = 0
+            e6c_window_mode = "full"
             if (
                 e6c_mode == "encrypted (ECS)"
                 and snapshot_gst_sec is not None
@@ -725,15 +794,48 @@ def _run_pipeline_legacy(
                 and float(total_uncertainty_ms) > 0
             ):
                 delta_t = float(gst_recs_start_eff) - float(snapshot_gst_sec)
+                _tau_mid_applied = False
+                _tau_prn = predicted_tau_ms.get(prn, predicted_tau_ms.get(str(prn)))
+                if _tau_prn is not None and not gst_is_calibrated_override:
+                    # Exact per-satellite propagation + satellite clock from the
+                    # ephemerides: the window only has to absorb the receiver /
+                    # recording-start uncertainty (still ± total_uncertainty).
+                    delta_t += float(_tau_prn) * 1e-3
+                    _tau_mid_applied = True
+                    _debug(f"  E6C PRN {prn}: per-PRN τ from ephemerides = {float(_tau_prn):.2f} ms "
+                           f"(orbit-class τ_mid would be {tau_mid_ms})")
+                elif tau_mid_ms and not gst_is_calibrated_override:
+                    try:
+                        delta_t += float(tau_mid_ms) * 1e-3
+                        _tau_mid_applied = True
+                    except (TypeError, ValueError):
+                        pass
                 abs_sample = int(delta_t * fs_hz)
                 predicted = abs_sample - int(start_sample)
                 if 0 <= predicted < iq_full.size:
-                    cp_est_e6c = predicted
-                    ns_acq_e6c = int(2.0 * float(total_uncertainty_ms) * 1e-3 * fs_hz)
+                    _half_win = int(float(total_uncertainty_ms) * 1e-3 * fs_hz)
+                    # perform_acquisition anchors cp_est at the window START and
+                    # only ns_acq - ns_seq lags are fully-overlapped candidates,
+                    # so: (a) when τ_mid centered the prediction, start the
+                    # window half a budget EARLY to actually cover ±total;
+                    # (b) grow the window by one ECS length so the declared
+                    # ±total span is searched end to end.
+                    _ns_seq_ecs = int(
+                        float(g.get("recs_length") or 16) * 1e-3 * fs_hz)
+                    if _tau_mid_applied:
+                        cp_est_e6c = max(0, predicted - _half_win)
+                    else:
+                        # Legacy semantics: time-only (early) prediction with a
+                        # forward window [prediction, prediction + 2·total].
+                        cp_est_e6c = predicted
+                    ns_acq_e6c = 2 * _half_win + _ns_seq_ecs
+                    e6c_window_mode = "acas"
                     _debug(
                         f"  E6C PRN {prn}: ACAS assist Δt={delta_t:.6f}s "
+                        f"(τ_mid={'applied' if _tau_mid_applied else 'off'}) "
                         f"abs_sample={abs_sample} start_sample={start_sample} → "
-                        f"cp_est={cp_est_e6c}, ns_acq={ns_acq_e6c}"
+                        f"window [{cp_est_e6c}, {cp_est_e6c + ns_acq_e6c}) "
+                        f"(±{float(total_uncertainty_ms):.1f} ms + ECS)"
                     )
                 else:
                     _debug(
@@ -831,28 +933,68 @@ def _run_pipeline_legacy(
 
             # C/N0
             nscode_e6c = int(fs_hz / E6_CHIP_RATE_HZ * len(e6c_code))
-            # Use the coherent/non-coherent counts ACTUALLY used in this
-            # acquisition (_ncoh_e6c/_npdi_e6c), not the raw config. For the ECS
-            # these are 1/1 (a single 16 ms coherent integration); passing the
-            # config ni_periods_e6 (e.g. 40) here biased C/N0 by -10log10(ni)
-            # (~-16 dB for ni=40).
+            # caf_peak_complex_e6c comes from caf_coh, which perform_acquisition
+            # resets every PDI block — the peak is ONE coherent integration of
+            # _ncoh_e6c periods regardless of the acquisition's n_pdi, so the
+            # estimator must be told ni=1. Passing _npdi_e6c (= ni_periods_e6
+            # for the public code) biased C/N0 by ~10·log10(ni) and drove weak
+            # peaks to −inf; for the ECS _npdi_e6c was already 1 so that path
+            # was unaffected.
             cn0_dbhz_e6c = estimate_cn0_gonzalo_salcedo(
                 signal_rx=iq_full,
                 caf_peak_complex=caf_peak_complex_e6c,
                 nscode=nscode_e6c,
-                nc=_ncoh_e6c, ni=_npdi_e6c, fs_hz=fs_hz,
+                nc=_ncoh_e6c, ni=1, fs_hz=fs_hz,
                 t_int_ref_ms=1.0
             )
 
-            # NOTE: the same-band E6B↔E6C diagnostic is DISABLED in the runner.
-            # E6B and E6C share band+satellite so δ should be ~0, but the folded E6B
-            # code phase does not carry a stable epoch reference relative to the late
-            # (+2-3 s offset) ECS peak: across passes the raw comparison swings
-            # between ~0 and the full code drift (~430 m), and a local re-correlation
-            # at the ECS epoch is too weak (1 ms coherent on the E6-B data channel)
-            # to be trusted. Until that is solved properly the runner reports the E6B
-            # check as N/A. The canonical SAS verdict is the cross-band E1B metric,
-            # which IS range-rate matched and works.
+            # Same-band E6-B measured AT the ECS epoch (peak_index_at_e6c) — feeds
+            # the "Range authentication (E6-C)" check (E6-C vs E6-B) in the runner.
+            # The folded E6-B phase from the snapshot start is NOT epoch-comparable
+            # to the late ECS peak (code drift between epochs swings up to ~430 m),
+            # so E6-B is re-correlated with NPDI in a short window anchored just
+            # before the ECS peak, at its own fine Doppler around the ECS's — the
+            # measurement validated in scripts/verify_trimmed_ecs.py (δ ≈ 0 m).
+            if e6c_mode == "encrypted (ECS)" and ppsp_db_e6c >= 5.0:
+                try:
+                    _abs_e6c = float(cp_est_e6c) + float(idx_interp_e6c)
+                    _e6b_chips2 = load_e6b_chips(prn)
+                    _ns_e6b = int(round(len(_e6b_chips2) * fs_hz / E6_CHIP_RATE_HZ))
+                    _cp_b = max(0, int(_abs_e6c) - 2000)
+                    # NPDI blocks that still fit in the loaded IQ after the anchor
+                    # (the ECS peak can sit near the end of the snapshot).
+                    _npdi_b = int(min(16, max(1, (iq_full.size - _cp_b - 8000) // _ns_e6b - 1)))
+                    _acq_b = perform_acquisition(
+                        signal_rx=iq_full,
+                        replica_chips=_e6b_chips2,
+                        fs_hz=fs_hz,
+                        doppler_bins=np.arange(doppler_e6c - 120.0, doppler_e6c + 121.0, 5.0),
+                        chip_rate_hz=E6_CHIP_RATE_HZ,
+                        carrier_freq_hz=E6_CARRIER_HZ,
+                        nc_coherent=1,
+                        n_pdi=_npdi_b,
+                        correct_code_doppler=True,
+                        use_boc=False,
+                        cp_est_ini=_cp_b,
+                        ns_acq=_ns_e6b + 8000,
+                    )
+                    _pdi_b = np.abs(_acq_b.caf_pdi) if np.iscomplexobj(_acq_b.caf_pdi) else np.asarray(_acq_b.caf_pdi)
+                    _fcol_b = int(np.argmax(_pdi_b.max(axis=0)))
+                    _prof_b = _pdi_b[:, _fcol_b].astype(np.float64)
+                    _pk_b = int(np.argmax(_prof_b))
+                    _ppsp_b = calculate_ppsp_db(_prof_b, _pk_b, exclusion_width)
+                    _idx_b, _ = interpolate_caf_peak_1d(_prof_b, mode=interpolation_mode, peak_idx=_pk_b)
+                    if _ppsp_b >= 5.0 and results_e6b and results_e6b[-1].get("prn") == prn:
+                        _cs_b = float(_cp_b) + float(_idx_b)
+                        results_e6b[-1]["peak_index_at_e6c"] = _cs_b
+                        results_e6b[-1]["ppsp_at_e6c_db"] = float(_ppsp_b)
+                        results_e6b[-1]["doppler_at_e6c_hz"] = float(_acq_b.doppler_bins[_fcol_b])
+                        _debug(f"  E6B PRN {prn} @ECS: cs={_cs_b:.2f} PPSP={_ppsp_b:.2f} dB "
+                               f"fd={float(_acq_b.doppler_bins[_fcol_b]):+.0f} Hz (n_pdi={_npdi_b})")
+                    else:
+                        _debug(f"  E6B PRN {prn} @ECS: weak peak (PPSP={_ppsp_b:.2f} dB) — same-band check N/A")
+                except Exception as _e_b:
+                    _debug(f"  E6B PRN {prn} @ECS: re-correlation failed: {_e_b}")
 
             correlation_profiles[f"E6C_PRN{prn}"] = {
                 "power": power_e6c,
@@ -873,6 +1015,12 @@ def _run_pipeline_legacy(
                 # position (needed for the E1B range-rate propagation) is
                 # cp_est + peak_index.
                 "cp_est": int(cp_est_e6c),
+                "abs_peak_index": float(cp_est_e6c) + float(idx_interp_e6c),
+                # Search-window audit trail: WHERE the ECS was allowed to appear.
+                # This bound is the strength of the range-authentication verdict
+                # ("detected within ±ε of the prediction" vs "found somewhere").
+                "window_used_samples": int(ns_acq_e6c),
+                "window_mode": e6c_window_mode,
                 "peak_power": peak_power_e6c,
                 "peak_power_interp": peak_interp_e6c,
                 "ppsp_db": ppsp_db_e6c,
@@ -890,10 +1038,15 @@ def _run_pipeline_legacy(
                 "signal": "E6C",
                 "error": str(e),
             })
-    
+        _debug(f"  PRN {prn}: E6 stage done in {_time.perf_counter() - _t_prn:.1f} s")
+
+    _debug(f"E6 stage (all {len(prns)} PRNs) took "
+           f"{_time.perf_counter() - _t_e6_stage:.1f} s")
+
     # ─────────────────────────────────────────────────────────────────────────
     # E1B CORRELATION  (perform_acquisition + BOC(1,1), auxiliary signal)
     # ─────────────────────────────────────────────────────────────────────────
+    _t_e1_stage = _time.perf_counter()
     if iq_full_e1 is not None and iq_full_e1.size > 0:
         _debug("Processing E1B correlation...")
 
@@ -1093,6 +1246,7 @@ def _run_pipeline_legacy(
     # ═══════════════════════════════════════════════════════════════════════════
     # Combine results and generate plot
     # ═══════════════════════════════════════════════════════════════════════════
+    _debug(f"E1 stage took {_time.perf_counter() - _t_e1_stage:.1f} s")
     all_results = results_e1 + results_e6b + results_e6c
     
     # Build RECS info for the plot
@@ -1101,16 +1255,27 @@ def _run_pipeline_legacy(
         recs_info["ecs_path"] = ecs_file
         recs_info["source"] = "Local file"
     
-    # Generate and save the correlation plot
-    plot_path = save_correlation_plot(
-        results=all_results,
-        iq_file_path=str(iq_file_path),
-        correlation_profiles=correlation_profiles,
-        fs_hz=fs_hz,
-        recs_info=recs_info,
-        ni_periods_e6=ni_periods_e6,
-        ni_periods_aux=ni_periods_aux,
-    )
+    # Generate and save the correlation plot.
+    # The report is a full HTML + kaleido (headless Chrome) export of every CAF;
+    # on a live monitor run nobody reads it and the browser export is guarded by
+    # a 120 s-per-image timeout, so `generate_plots: false` skips the whole
+    # stage. Default True keeps the standalone/GUI behaviour unchanged.
+    generate_plots = bool(data.get("generate_plots", True))
+    if generate_plots:
+        _t_plot = _time.perf_counter()
+        plot_path = save_correlation_plot(
+            results=all_results,
+            iq_file_path=str(iq_file_path),
+            correlation_profiles=correlation_profiles,
+            fs_hz=fs_hz,
+            recs_info=recs_info,
+            ni_periods_e6=ni_periods_e6,
+            ni_periods_aux=ni_periods_aux,
+        )
+        _debug(f"Correlation report written in {_time.perf_counter() - _t_plot:.1f} s")
+    else:
+        plot_path = None
+        _debug("generate_plots=false -> correlation report skipped")
     
     # Separate E1 and E6 results for SatelliteAuthenticator
     e6_all_results = results_e6b + results_e6c
@@ -1181,6 +1346,19 @@ def run_pipeline(
         "correlation_profiles": raw.get("correlation_profiles", {}),
     }
     plot_path = raw.get("plot_path")
+    # Persist the measurements (not the CAF profiles) so the PVT / APL can be
+    # re-run offline on this execution without repeating the correlation.
+    try:
+        from utils.execution_context import get_execution_context
+        _ctx = get_execution_context()
+        if _ctx.get_execution_id():
+            _out = Path(_ctx.get_execution_results_dir()) / "correlation_results.json"
+            with open(_out, "w", encoding="utf-8") as _f:
+                json.dump({k: v for k, v in correlation_results.items()
+                           if k != "correlation_profiles"}, _f, indent=1, default=str)
+            _debug(f"Correlation results saved to: {_out}")
+    except Exception as _exc:
+        _debug(f"Could not save correlation_results.json (non-fatal): {_exc}")
     return {
         "outputs": {
             "correlation_results": correlation_results,

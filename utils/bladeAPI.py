@@ -130,32 +130,63 @@ class BladeUIAPI:
             params={'date': time_str}
         )
     
+    def get_server_time(self) -> Optional[datetime]:
+        """The recording server's own clock, from the HTTP ``Date`` header.
+
+        The station stamps its recordings with ITS clock. When that clock has
+        drifted from ours, timestamps computed here do not match the ones it
+        writes, and a recording can never be found. Reading the server clock
+        lets the caller measure the offset and work in the station's terms.
+        Returns None if the header is missing or unparsable.
+        """
+        from email.utils import parsedate_to_datetime
+        try:
+            resp = requests.head(self.base_url, timeout=min(10, self.DEFAULT_TIMEOUT),
+                                 verify=False)
+            raw = resp.headers.get("Date")
+            if not raw:
+                return None
+            parsed = parsedate_to_datetime(raw)
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=timezone.utc)
+            return parsed.astimezone(timezone.utc)
+        except Exception:  # noqa: BLE001 - never let a clock probe break a run
+            return None
+
     def find_recent_recordings(
-        self, 
-        after_time: datetime, 
-        tolerance_seconds: int = 120
+        self,
+        after_time: datetime,
+        tolerance_seconds: int = 120,
+        tolerance_before_seconds: Optional[int] = None,
     ) -> Dict[str, Any]:
         """
-        Find recordings within a time window after the specified time.
-        
+        Find recordings within a time window around the specified time.
+
         Since the exact recording timestamp may differ from the scheduled time,
         this method searches for recordings completed within a tolerance window.
-        
+        The window is two-sided: a station whose clock runs BEHIND ours stamps
+        its recordings EARLIER than the time we asked for, and a forward-only
+        window can never match them no matter how wide it is.
+
         Args:
-            after_time: The earliest expected recording time (UTC)
-            tolerance_seconds: How many seconds after to search (default 120s = 2 min)
-            
+            after_time: The expected recording time (UTC)
+            tolerance_seconds: How many seconds after to search (default 120s)
+            tolerance_before_seconds: How many seconds before to search.
+                Defaults to *tolerance_seconds* (symmetric window).
+
         Returns:
             Dict with 'records_state' and 'records' list similar to check_recording_status
         """
         from datetime import timezone
-        
+
         all_records = self.list_recordings()
-        
-        # Calculate time window
-        window_start = after_time
+
+        # Calculate time window (two-sided)
+        before = (tolerance_seconds if tolerance_before_seconds is None
+                  else tolerance_before_seconds)
+        window_start = after_time - timedelta(seconds=before)
         window_end = after_time + timedelta(seconds=tolerance_seconds)
-        
+
         matching_records = []
         for rec in all_records:
             rec_datetime_str = rec.get("datetime", "")

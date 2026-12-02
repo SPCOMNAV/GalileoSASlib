@@ -19,6 +19,8 @@ from utils.utils import (
     DATA_DIR,
 )
 
+from utils import site as site_config
+
 # Import from dedicated BladeAPI module
 from utils.bladeAPI import (
     BladeUIAPI,
@@ -184,9 +186,45 @@ def _get_output_dir(config: Dict[str, Any]) -> Path:
     return output_dir
 
 
+def _next_aligned_time(align_seconds: int, lead_seconds: float) -> datetime:
+    """Next wall-clock instant that is a whole multiple of *align_seconds*,
+    at least *lead_seconds* from now.
+
+    ``align_seconds`` is counted from midnight UTC, so 60 lands on whole
+    minutes and 1 on whole seconds. Values that divide 3600 behave as expected.
+    """
+    target = datetime.now(timezone.utc) + timedelta(seconds=max(0.0, lead_seconds))
+    if align_seconds <= 1:
+        return (target.replace(microsecond=0) + timedelta(seconds=1)
+                if target.microsecond else target)
+    secs = target.hour * 3600 + target.minute * 60 + target.second
+    rem = secs % align_seconds
+    if rem or target.microsecond:
+        target = target.replace(microsecond=0) + timedelta(seconds=align_seconds - rem)
+    return target
+
+
 def _parse_scheduled_time(config: Dict[str, Any]) -> datetime:
-    """Parse scheduled_time from config or return current time."""
-    scheduled_str = config.get("scheduled_time", "")
+    """Resolve the recording epoch from ``scheduled_time``.
+
+    Accepted forms:
+      * ``"next:<N>"``  -- next instant aligned to N whole seconds, at least
+        ``schedule_lead_seconds`` from now. This is what an unattended monitor
+        wants: the epoch is a round second known BEFORE the recording exists,
+        so the RECS request and the ACAS search can be built against it and
+        ``find_recent_recordings`` looks for a timestamp both sides agree on.
+      * an ISO timestamp -- used verbatim (campaign/manual runs).
+      * empty -- current time (legacy ``record_now`` behaviour, in which the
+        API picks the actual instant and the two clocks can drift apart).
+    """
+    scheduled_str = str(config.get("scheduled_time", "") or "").strip()
+    if scheduled_str.lower().startswith("next:"):
+        try:
+            align = int(scheduled_str.split(":", 1)[1])
+        except (ValueError, IndexError):
+            align = 60
+        lead = float(config.get("schedule_lead_seconds", 90.0))
+        return _next_aligned_time(align, lead)
     if scheduled_str:
         parsed = parse_iso_datetime(scheduled_str)
         if parsed:
@@ -221,7 +259,7 @@ def schedule_recording(
     data = dict(config) if config else load_config()
     
     # API connection
-    api_base_url = data.get("api_base_url", "")
+    api_base_url = (data.get("api_base_url") or "").strip() or site_config.BLADERF_API_BASE_URL
     api_username = data.get("api_username", "")
     api_password = data.get("api_password", "")
     
@@ -243,9 +281,44 @@ def schedule_recording(
     _log("Server is available")
     
     # Parse timing
-    record_now = data.get("record_now", False)
+    record_now = bool(data.get("record_now", False))
     scheduled_time = _parse_scheduled_time(data)
     duration_seconds = float(data.get("duration_seconds", 1.0))
+
+    # "record now" and an explicit epoch are mutually exclusive: with record_now
+    # the API picks the actual instant, which then no longer matches the
+    # timestamp download_recording searches for (tolerance is only +/-120 s).
+    # An explicit scheduled_time always wins.
+    if record_now and str(data.get("scheduled_time", "") or "").strip():
+        _log("scheduled_time set -> ignoring record_now (the API would pick its "
+             "own instant and the recording could not be matched back)")
+        record_now = False
+    # --- station clock offset -------------------------------------------
+    # The station stamps recordings with ITS clock, and that is the timestamp
+    # download_recording has to match. If the two clocks disagree by more than
+    # the match tolerance the recording is never found, so measure the offset
+    # and schedule in the station's terms. Positive = station ahead of us.
+    clock_offset_sec = 0.0
+    if bool(data.get("compensate_server_clock", True)):
+        try:
+            _probe = BladeUIAPI(api_base_url, api_username, api_password)
+            _server_now = _probe.get_server_time()
+        except Exception:  # noqa: BLE001
+            _server_now = None
+        if _server_now is not None:
+            clock_offset_sec = (_server_now - datetime.now(timezone.utc)).total_seconds()
+            if abs(clock_offset_sec) >= 1.0:
+                _log(f"Station clock is {clock_offset_sec:+.1f} s vs ours -- "
+                     f"scheduling in station time and compensating the epoch")
+                scheduled_time = scheduled_time + timedelta(seconds=clock_offset_sec)
+        else:
+            _log("Could not read the station clock (no Date header); "
+                 "assuming both clocks agree")
+
+    _log(f"Recording epoch: {scheduled_time.isoformat()} "
+         f"({'record now' if record_now else 'scheduled'}), "
+         f"duration {duration_seconds} s, "
+         f"station clock offset {clock_offset_sec:+.1f} s")
     
     # Build BladeRF config
     bladerf_config = build_bladerf_config(
@@ -293,6 +366,11 @@ def schedule_recording(
     pending_record = {
         "scheduled_time": scheduled_time.isoformat(),
         "ready_time": ready_time.isoformat(),
+        # Station-minus-us, so the download step can look for the timestamp the
+        # station will actually write and report the true UTC of the capture.
+        "clock_offset_sec": clock_offset_sec,
+        "recording_match_tolerance_sec": float(
+            data.get("recording_match_tolerance_sec", 120.0)),
         "duration_seconds": duration_seconds,
         "api_base_url": api_base_url,
         "api_username": api_username,
@@ -351,10 +429,10 @@ def download_recording(
     else:
         return {"status": "error", "error": "No config or scheduled_time provided"}
     
-    api_base_url = data.get("api_base_url", "")
+    api_base_url = (data.get("api_base_url") or "").strip() or site_config.BLADERF_API_BASE_URL
     api_username = data.get("api_username", "")
     api_password = data.get("api_password", "")
-    output_dir = Path(data.get("output_dir", str(DEFAULT_OUTPUT_DIR)))
+    output_dir = Path(data.get("output_dir") or str(DEFAULT_OUTPUT_DIR))
     poll_interval = float(data.get("poll_interval_seconds", 10.0))
     timeout_minutes = float(data.get("download_timeout_minutes", 30.0))
     
@@ -365,7 +443,13 @@ def download_recording(
     record_time = parse_iso_datetime(record_time_str)
     if not record_time:
         return {"status": "error", "error": f"Invalid scheduled_time: {record_time_str}"}
-    
+
+    # `record_time` is already expressed in the station's clock (schedule_recording
+    # shifted it by the measured offset), so it is directly comparable with the
+    # timestamps the station writes. Keep the offset to report the true UTC.
+    clock_offset_sec = float(data.get("clock_offset_sec", 0.0) or 0.0)
+    match_tolerance = float(data.get("recording_match_tolerance_sec", 120.0) or 120.0)
+
     _log(f"Checking recording status for {record_time_str}...")
     
     try:
@@ -378,8 +462,10 @@ def download_recording(
         while datetime.now(timezone.utc) < timeout:
             # Use find_recent_recordings to search within a time window
             # This handles cases where actual recording time differs from scheduled time
-            status = api.find_recent_recordings(record_time, tolerance_seconds=120)
-            _log(f"Recording state: {status.get('records_state', 'unknown')}")
+            status = api.find_recent_recordings(
+                record_time, tolerance_seconds=int(match_tolerance))
+            _log(f"Recording state: {status.get('records_state', 'unknown')} "
+                 f"(window {record_time.isoformat()} +/-{match_tolerance:.0f} s)")
             
             if status.get("records_state") == "Completed":
                 records = status.get("records", [])
@@ -415,11 +501,23 @@ def download_recording(
         # Remove from pending
         remove_pending_recording(record_time_str)
         
+        # True UTC of the capture: the station stamped it with its own clock,
+        # so undo the measured offset. This is the epoch the RECS request and
+        # the ACAS search must use -- matching the recording is not enough, the
+        # epoch has to be right too.
+        true_epoch = record_time - timedelta(seconds=clock_offset_sec)
+        if abs(clock_offset_sec) >= 1.0:
+            _log(f"Capture epoch: {true_epoch.isoformat()} UTC "
+                 f"(station stamp {record_time.isoformat()}, "
+                 f"offset {clock_offset_sec:+.1f} s undone)")
+
         return {
             "status": "downloaded",
             "downloaded_files": downloaded_files,
             "output_dir": str(output_dir),
             "manual_mode": False,
+            "station_clock_offset_sec": clock_offset_sec,
+            "capture_epoch_utc": true_epoch.isoformat(),
         }
         
     except Exception as e:

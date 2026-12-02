@@ -5,6 +5,7 @@ Includes correlation plots and E1B vs E6B peak comparison plots.
 """
 from __future__ import annotations
 
+import threading
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -580,6 +581,35 @@ def generate_correlation_overview_matplotlib(
     finally:
         plt.close(fig)
     return output_path
+
+
+def _write_image_with_timeout(fig, path: str, scale: float = 2, timeout_s: float = 120.0) -> bool:
+    """``fig.write_image`` guarded by a wall-clock timeout.
+
+    kaleido drives a headless Chrome; on big figures (tens of MB of CAF
+    traces) or under memory pressure it can hang forever, which froze the
+    whole pipeline before the ephemerides/PVT blocks (run 20260914_002257).
+    The export runs in a daemon thread; if it does not return in time we log
+    and carry on without the static image (the interactive HTML is already
+    saved). Returns True when the file was written."""
+    err: List[BaseException] = []
+
+    def _target():
+        try:
+            fig.write_image(path, scale=scale)
+        except BaseException as exc:  # noqa: BLE001 - reported below
+            err.append(exc)
+
+    th = threading.Thread(target=_target, daemon=True, name="kaleido-export")
+    th.start()
+    th.join(timeout_s)
+    if th.is_alive():
+        _debug(f"kaleido export timed out after {timeout_s:.0f} s -- skipping {Path(path).name}")
+        return False
+    if err:
+        _debug(f"kaleido export failed (non-fatal): {err[0]}")
+        return False
+    return Path(path).exists()
 
 
 def save_correlation_plot(
@@ -1204,14 +1234,15 @@ def save_correlation_plot(
         n_rows1 = max(total_rows, 1)
         fig1.update_layout(width=width_px, height=max(300 * n_rows1, 600))
         img1 = plots_dir / f"_corr_fig1_{timestamp}.png"
-        fig1.write_image(str(img1), scale=2)
-        parts = [img1]
-        if fig2_obj is not None:
+        parts = [img1] if _write_image_with_timeout(fig1, str(img1), scale=2) else []
+        if fig2_obj is not None and parts:
             fig2_obj.update_layout(width=width_px,
                                    height=max(360 * num_comparison_plots, 400))
             img2 = plots_dir / f"_corr_fig2_{timestamp}.png"
-            fig2_obj.write_image(str(img2), scale=2)
-            parts.append(img2)
+            if _write_image_with_timeout(fig2_obj, str(img2), scale=2):
+                parts.append(img2)
+        if not parts:
+            raise ImportError("kaleido export unavailable")
 
         # Stack the two panels vertically into one image.
         try:
@@ -1238,7 +1269,7 @@ def save_correlation_plot(
                 except OSError:
                     pass
     except ImportError:
-        _debug("kaleido not installed -- skipping combined correlation image.")
+        _debug("kaleido not installed/unavailable -- skipping combined correlation image.")
 
     return str(plot_path)
 

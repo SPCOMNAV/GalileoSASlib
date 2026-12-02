@@ -647,6 +647,21 @@ def perform_acquisition(
                 replica_chips, chip_rate_hz, fs_hz, ns_seq)
         base_replica_ft_conj = np.conj(np.fft.fft(base_replica, n=Nfft))
 
+    # --- per-Doppler-bin replica FFT cache (code-Doppler correction ON) ---
+    # With code-Doppler correction the replica is resampled at
+    # Rcd = Rc*(1 + fd/Fc), so it changes with the Doppler bin -- but NOT with
+    # the integration block: outside ACAS mode every block uses the same chips.
+    # The loop below would regenerate and re-FFT it once per (block, bin);
+    # caching it per bin turns num_int*num_freq_bins replica FFTs into
+    # num_freq_bins. Bit-exact: the cached array is the one the loop computed.
+    # Guarded by a memory budget so the huge-Nfft ACAS-style windows (a 1 s
+    # E6-C search is Nfft = 2^25 = 268 MB per bin) fall back to on-the-fly.
+    _REPLICA_CACHE_BUDGET_BYTES = 256 * 1024 * 1024
+    replica_ft_cache = None
+    if correct_code_doppler and not acas_mode and carrier_freq_hz > 0:
+        if num_freq_bins * Nfft * 8 <= _REPLICA_CACHE_BUDGET_BYTES:
+            replica_ft_cache = [None] * num_freq_bins
+
     # --- initialise output CAFs ---
     if pdi_method == 'Coh':
         caf_pdi = np.zeros((num_time_bins, num_freq_bins), dtype=np.complex128)
@@ -727,6 +742,10 @@ def perform_acquisition(
                     replica_ft_conj = base_replica_ft_conj
                 elif acas_mode and not correct_code_doppler:
                     replica_ft_conj = period_replica_ft_conj
+                elif replica_ft_cache is not None and replica_ft_cache[f_idx] is not None:
+                    # Same chips, same bin -> same code-Doppler replica as a
+                    # previous block; reuse instead of regenerating + re-FFT.
+                    replica_ft_conj = replica_ft_cache[f_idx]
                 else:
                     # Need fresh replica (code-Doppler corrected)
                     rcd = chip_rate_hz * (1.0 + fd / carrier_freq_hz) \
@@ -739,6 +758,8 @@ def perform_acquisition(
                         rep = generate_sampled_replica(
                             period_chips, rcd, fs_hz, ns_rep)
                     replica_ft_conj = np.conj(np.fft.fft(rep, n=Nfft))
+                    if replica_ft_cache is not None:
+                        replica_ft_cache[f_idx] = replica_ft_conj
 
                 # PCPS correlation (inlined for efficiency)
                 signal_ft = np.fft.fft(signal_wiped, n=Nfft)

@@ -53,13 +53,14 @@
           "type": "string",
           "component": "input",
           "width": 8,
-          "default": "https://217.111.132.9:50567",
+          "default": "",
           "path": "sas_server_url",
           "help": "SAS server base URL",
           "dependsOn": {
             "field": "sas_online_enabled",
             "value": true
-          }
+          },
+          "description": "SAS server URL. Empty = site config (SASLIB_SAS_SERVER_BASE_URL)."
         },
         {
           "id": "sas_provider",
@@ -81,7 +82,7 @@
           "type": "int",
           "component": "input",
           "width": 3,
-          "default": 25,
+          "default": 0,
           "path": "sas_year",
           "props": {
             "type": "number",
@@ -92,7 +93,8 @@
           "dependsOn": {
             "field": "sas_online_enabled",
             "value": true
-          }
+          },
+          "description": "2-digit year for the SAS SLOG file. 0 = auto (derived from the pipeline GST epoch or current date)."
         },
         {
           "id": "sas_day_of_year",
@@ -100,7 +102,7 @@
           "type": "int",
           "component": "input",
           "width": 3,
-          "default": 360,
+          "default": 0,
           "path": "sas_day_of_year",
           "props": {
             "type": "number",
@@ -111,7 +113,8 @@
           "dependsOn": {
             "field": "sas_online_enabled",
             "value": true
-          }
+          },
+          "description": "Day of year for the SAS SLOG file. 0 = auto (derived from the pipeline GST epoch or current date)."
         },
         {
           "id": "sas_timeout",

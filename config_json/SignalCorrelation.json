@@ -2,20 +2,14 @@
   "sample_rate_hz": 20000000.0,
   "start_sample": 0,
   "num_samples": -1,
-  "ni_periods_e6": 20,
-  "nc_coherent_e6": 1,
-  "ni_periods_aux": 5,
-  "nc_coherent_aux": 1,
   "doppler_min_hz": -6500.0,
   "doppler_max_hz": 6500.0,
   "doppler_step_hz": 100.0,
   "correct_code_doppler": true,
-  "correct_range_rate": true,
   "fine_doppler_search": false,
   "fine_doppler_range_hz": 200.0,
-  "pdi_method": "NPDI",
-  "exp_n_coh": 2.0,
-  "save_all_cafs": false,
   "interpolation_mode": "quadratic-polynomial-3-points",
-  "ppsp_exclusion_chips": 50
+  "ppsp_exclusion_chips": 50,
+  "use_ephemeris_doppler": true,
+  "ephemeris_doppler_window_hz": 400.0
 }

@@ -345,7 +345,8 @@ def register_callbacks(app: Dash) -> None:
                     # Get result data based on block type
                     result_data = _get_result_data_for_block(
                         bid, recs_parser_data, recs_decrypt_data,
-                        signal_corr_data, snapshot_data, time_sync_data, ephemerides_data, almanac_data
+                        signal_corr_data, snapshot_data, time_sync_data, ephemerides_data, almanac_data,
+                        pvt_data
                     )
                     
                     if result_data and (schema.get("result_fields") or schema.get("result_display")):
@@ -799,10 +800,10 @@ def register_callbacks(app: Dash) -> None:
             return (no_update, f"Error: {e}", "red", False, "Format error", no_update)
 
 
-def _get_result_data_for_block(block_id, recs_parser_data, recs_decrypt_data, signal_corr_data, snapshot_data, time_sync_data=None, ephemerides_data=None, almanac_data=None):
+def _get_result_data_for_block(block_id, recs_parser_data, recs_decrypt_data, signal_corr_data, snapshot_data, time_sync_data=None, ephemerides_data=None, almanac_data=None, pvt_data=None):
     """
     Get the appropriate result data for a block.
-    
+
     First checks the UI store data passed as arguments.
     If store is empty, falls back to PipelineState results.
     """
@@ -815,6 +816,7 @@ def _get_result_data_for_block(block_id, recs_parser_data, recs_decrypt_data, si
         "TimeReferenceSynchronizer": time_sync_data,
         "AlmanacManagement": almanac_data,
         "EphemeridesManagement": ephemerides_data,
+        "PVTComputation": pvt_data,
     }
     
     # First, try the UI store

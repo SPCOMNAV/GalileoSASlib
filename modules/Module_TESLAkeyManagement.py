@@ -26,6 +26,7 @@ from utils.utils import (
     RESULTS_DIR,
     GST_WEEK_SECONDS,
 )
+from utils.time_galileo import GalileoTime
 
 ################################################ CONSTANTS ################################################
 
@@ -35,8 +36,9 @@ SLOG_DATA_DIR = BASE_DIR / "data" / "SLOG"  # data/SLOG (not dataset-specific)
 # Output: exported keys go to RESULTS_DIR
 DEFAULT_OUTPUT_DIR = RESULTS_DIR / "OSNMA_TESLA_Keys"
 
-# SAS Online Server Configuration
-SAS_SERVER_BASE_URL = "https://217.111.132.9:50567"
+# SAS Online Server Configuration — single-sourced from the site config
+# (site_config.json / SASLIB_SAS_SERVER_BASE_URL).
+from utils.site import SAS_SERVER_BASE_URL
 SAS_SLOG_ENDPOINT = "/SLOG"
 
 EPOCH_SHIFT = 30
@@ -502,8 +504,8 @@ def parse_slog(slog_text: str) -> Dict[int, str]:
 
 def download_slog_from_sas(
     provider: str = "GSCX",
-    year: int = 25,
-    day_of_year: int = 360,
+    year: Optional[int] = None,
+    day_of_year: Optional[int] = None,
     server_url: str = SAS_SERVER_BASE_URL,
     output_dir: Optional[Path] = None,
     timeout: int = 30,
@@ -534,9 +536,16 @@ def download_slog_from_sas(
             "keys": {},
         }
     
+    # Default to today (GST calendar, matching the ACAS YYDDD convention)
+    # instead of any fixed date.
+    if year is None or day_of_year is None:
+        _cal = GalileoTime.now().gst_calendar_datetime
+        year = _cal.year % 100 if year is None else int(year)
+        day_of_year = _cal.timetuple().tm_yday if day_of_year is None else int(day_of_year)
+
     out_dir = output_dir or SLOG_DATA_DIR
     out_dir.mkdir(parents=True, exist_ok=True)
-    
+
     # Build filename: GSCX01_25360.LOG
     filename = f"{provider}01_{year:02d}{day_of_year:03d}.LOG"
     url = f"{server_url.rstrip('/')}{SAS_SLOG_ENDPOINT}/{provider}/{year:02d}/{filename}"
@@ -829,15 +838,32 @@ def _run_pipeline_legacy(
     # Extract configuration values
     _manual_mode = bool(data.get("manual_mode", True))
     _sas_online_enabled = bool(data.get("sas_online_enabled", False))
-    _manual_keys_path = data.get("manual_keys_path", "data/datasetION/OSNMA_TESLA_Keys/osnma_keys.xml")
+    # Default keys path follows the active dataset (DATA_DIR), not a fixed one.
+    _manual_keys_path = data.get("manual_keys_path") or str(DEFAULT_MANUAL_XML)
     _default_osnma_url = "https://osnmalib.eu/septentrio/subframe_json"
     osnma_url = data.get("osnma_url", "") or _default_osnma_url  # fallback if empty string
-    
+
     # SAS Online configuration
-    sas_server_url = data.get("sas_server_url", SAS_SERVER_BASE_URL)
+    sas_server_url = data.get("sas_server_url") or SAS_SERVER_BASE_URL
     sas_provider = data.get("sas_provider", "GSCX")
-    sas_year = int(data.get("sas_year", 25))
-    sas_day = int(data.get("sas_day_of_year", 360))
+    # SLOG target date: 0/absent = AUTO — derived from the pipeline GST epoch
+    # when set, else from the current time (GST calendar, ACAS YYDDD
+    # convention). An explicit sas_year/sas_day_of_year in config still wins.
+    try:
+        sas_year = int(data.get("sas_year") or 0)
+        sas_day = int(data.get("sas_day_of_year") or 0)
+    except (TypeError, ValueError):
+        sas_year, sas_day = 0, 0
+    if not (sas_year and sas_day):
+        try:
+            _gst = float(data.get("gst_start_time_sec") or 0)
+        except (TypeError, ValueError):
+            _gst = 0.0
+        _gt = GalileoTime(_gst) if _gst > 0 else GalileoTime.now()
+        _cal = _gt.gst_calendar_datetime
+        sas_year = sas_year or _cal.year % 100
+        sas_day = sas_day or _cal.timetuple().tm_yday
+        _debug(f"SAS SLOG date auto-derived: year={sas_year:02d} doy={sas_day:03d}")
     sas_timeout = int(data.get("sas_timeout", 30))
     
     filter_enabled = bool(data.get("filter_enabled", False))
@@ -993,6 +1019,11 @@ def run_pipeline(
     produces: tesla_keys
     """
     g = dict(globals or {})
+    # Forward the pipeline GST epoch so the SAS SLOG date can be auto-derived
+    # from the processed snapshot instead of a fixed year/day.
+    config = dict(config or {})
+    if not config.get("gst_start_time_sec") and g.get("gst_start_time_sec"):
+        config["gst_start_time_sec"] = g["gst_start_time_sec"]
     raw = _run_pipeline_legacy(
         config=config,
         manual_mode=bool(g.get("tesla_file_enabled", True)),

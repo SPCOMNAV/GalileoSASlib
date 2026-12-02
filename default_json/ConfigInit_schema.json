@@ -82,6 +82,92 @@
       ]
     },
     {
+      "title": "Receiver Position & Mask",
+      "description": "Approximate receiver position and elevation mask. When the position is known it is published to every block so uncertainty can be scaled by elevation, and troposphere / real-time weather can be applied.",
+      "fields": [
+        {
+          "id": "estimated_position_enabled",
+          "label": "Use Estimated Receiver Position",
+          "type": "bool",
+          "component": "switch",
+          "width": 6,
+          "default": false,
+          "path": "estimated_position_enabled",
+          "help": "When ON, the approximate position below is published to all blocks so uncertainty can be scaled by elevation, and troposphere / real-time weather can be used."
+        },
+        {
+          "id": "elevation_mask_deg",
+          "label": "Elevation Mask (deg)",
+          "type": "float",
+          "component": "input",
+          "width": 6,
+          "default": 5.0,
+          "path": "elevation_mask_deg",
+          "props": {
+            "type": "number",
+            "min": 0,
+            "max": 90,
+            "step": 1
+          },
+          "help": "Satellites below this elevation are excluded and the propagation uncertainty is scaled accordingly (used when the estimated position is known)."
+        },
+        {
+          "id": "estimated_latitude_deg",
+          "label": "Latitude (deg)",
+          "type": "float",
+          "component": "input",
+          "width": 4,
+          "default": 41.5007,
+          "path": "estimated_latitude_deg",
+          "props": {
+            "type": "number",
+            "step": 0.0001
+          },
+          "help": "Approximate receiver latitude (WGS84, degrees).",
+          "dependsOn": {
+            "field": "estimated_position_enabled",
+            "value": true
+          }
+        },
+        {
+          "id": "estimated_longitude_deg",
+          "label": "Longitude (deg)",
+          "type": "float",
+          "component": "input",
+          "width": 4,
+          "default": 2.1136,
+          "path": "estimated_longitude_deg",
+          "props": {
+            "type": "number",
+            "step": 0.0001
+          },
+          "help": "Approximate receiver longitude (WGS84, degrees).",
+          "dependsOn": {
+            "field": "estimated_position_enabled",
+            "value": true
+          }
+        },
+        {
+          "id": "estimated_altitude_m",
+          "label": "Altitude (m)",
+          "type": "float",
+          "component": "input",
+          "width": 4,
+          "default": 146.0,
+          "path": "estimated_altitude_m",
+          "props": {
+            "type": "number",
+            "step": 1
+          },
+          "help": "Approximate receiver ellipsoidal height (metres).",
+          "dependsOn": {
+            "field": "estimated_position_enabled",
+            "value": true
+          }
+        }
+      ]
+    },
+    {
       "title": "Test Parameters",
       "description": "Parameters for testing",
       "fields": [
@@ -105,14 +191,15 @@
           "type": "string",
           "component": "input",
           "width": 6,
-          "default": "14",
+          "default": "",
           "path": "svid_encrypted",
           "validation": "svid_list",
           "optional": true,
           "props": {
             "placeholder": "Comma-separated encrypted SVID list"
           },
-          "help": "Subset of SVIDs that are encrypted and require RECS decryption (valid: 1-36)"
+          "help": "Subset of SVIDs that are encrypted and require RECS decryption (valid: 1-36)",
+          "description": "Comma-separated PRNs broadcasting encrypted E6-C (ECS). Empty = none."
         },
         {
           "id": "recs_length",
@@ -202,7 +289,7 @@
           "type": "string",
           "component": "input",
           "width": 12,
-          "default": "data/datasetION/RECS_Unitary",
+          "default": "",
           "path": "recs_directory",
           "props": {
             "placeholder": "Path to directory containing RECS files"
@@ -219,7 +306,7 @@
           "type": "string",
           "component": "input",
           "width": 12,
-          "default": "data/datasetION/BGD",
+          "default": "",
           "path": "bgd_file_path",
           "props": {
             "placeholder": "Path to BGD data file or directory"
@@ -236,7 +323,7 @@
           "type": "string",
           "component": "input",
           "width": 12,
-          "default": "data/datasetION/OSNMA_TESLA_Keys/osnma_keys.xml",
+          "default": "",
           "path": "tesla_file_path",
           "props": {
             "placeholder": "Path to TESLA keys XML or directory"

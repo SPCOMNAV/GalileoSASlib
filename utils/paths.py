@@ -10,6 +10,8 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
+from utils.site import DATASET_NAME
+
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Common Paths
@@ -20,8 +22,9 @@ BASE_DIR = BLOCKS_UTILS_DIR.parent
 SCHEMA_DIR = BASE_DIR / "default_json"
 CONFIG_DIR = BASE_DIR / "config_json"
 
-# Dataset configuration - change DATASET_NAME to switch datasets
-DATASET_NAME = "datasetION"
+# Active dataset comes from the site config (site_config.json or
+# SASLIB_DATASET_NAME); these are only the DEFAULT data/results roots used
+# when a pipeline config does not provide explicit paths.
 DATA_DIR = BASE_DIR / "data" / DATASET_NAME
 RESULTS_DIR = BASE_DIR / "results" / DATASET_NAME
 

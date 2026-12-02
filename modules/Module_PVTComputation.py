@@ -42,6 +42,11 @@ from utils.utils import (
     get_results_subdir,
 )
 from utils.time_galileo import GalileoTime
+from utils.site import (
+    REFERENCE_LATITUDE,
+    REFERENCE_LONGITUDE,
+    REFERENCE_ALTITUDE_M,
+)
 
 ################################################ CONSTANTS ################################################
 
@@ -338,13 +343,24 @@ def _satpos_from_eph(eph: Dict[str, Any], tx_tow: float, rx_tow: float) -> Tuple
     return pos, sat_clk
 
 
+def e1b_healthy(sv_health: Any) -> bool:
+    """Galileo I/NAV SV health as stored in RINEX 3 is a bit-field:
+    bit 0 E1-B DVS · bits 1-2 E1-B HS · bit 3 E5a DVS · bits 4-5 E5a HS ·
+    bit 6 E5b DVS · bits 7-8 E5b HS. An E1-B user only cares about bits 0-2
+    (e.g. E14 broadcasts 16 = E5a HS≠0 while its E1-B is perfectly usable)."""
+    try:
+        return (int(float(sv_health)) & 0b111) == 0
+    except (TypeError, ValueError):
+        return False
+
+
 def _select_best_eph(ephemerides: List[Dict], prn: int, t_tow: float) -> Optional[Dict]:
     """Pick the ephemeris closest to *t_tow* for *prn*."""
     candidates = [e for e in ephemerides if e["prn"] == prn]
     if not candidates:
         return None
-    # Prefer healthy, then closest
-    healthy = [e for e in candidates if e.get("sv_health", 0) == 0]
+    # Prefer E1-B-healthy, then closest
+    healthy = [e for e in candidates if e1b_healthy(e.get("sv_health", 0))]
     pool = healthy if healthy else candidates
     return min(pool, key=lambda e: abs(check_t(e["toe"] - t_tow)))
 
@@ -574,6 +590,7 @@ def ct_prange(
     n_iter: int = 7,
     altitude_constraint_m: Optional[float] = None,
     fix_time: bool = False,
+    tropo_cfg: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
     Coarse-Time Pseudorange navigation with code-period ambiguity resolution.
@@ -654,13 +671,24 @@ def ct_prange(
         # ------- Elevation / tropo / iono -------
         topo_el = np.zeros(nsat)
         topo_az = np.zeros(nsat)
+        _tropo_model = (tropo_cfg or {}).get("model", "goad_goodman")
         for i in range(nsat):
             dX = sat_pos[:, i] - XYZ
             az, el, _ = topocent(XYZ, dX)
             topo_az[i] = az
             topo_el[i] = el
-            trop_corr[i] = tropo(math.sin(math.radians(el)),
-                                 0.0, 1013.0, 293.0, 50.0, 0.0, 0.0, 0.0)
+            if _tropo_model == "saastamoinen_niell":
+                # Standard model: Saastamoinen zenith × Niell mapping, with
+                # real weather when available (see utils/troposphere.py).
+                from utils.troposphere import tropo_delay_m
+                trop_corr[i] = tropo_delay_m(
+                    el, lat, h,
+                    (tropo_cfg or {}).get("doy", 180.0),
+                    (tropo_cfg or {}).get("met"))["tropo_m"]
+            else:
+                # Legacy Goad & Goodman with fixed standard atmosphere.
+                trop_corr[i] = tropo(math.sin(math.radians(el)),
+                                     0.0, 1013.0, 293.0, 50.0, 0.0, 0.0, 0.0)
             if iono_alpha is not None and iono_beta is not None:
                 ion[i] = iono_klobuchar(iono_alpha, iono_beta,
                                         lat / 180.0, lon / 180.0,
@@ -752,6 +780,10 @@ def ct_prange(
         "rms_m": rms,
         "PDOP": pdop,
         "n_ambiguities": n_arr.tolist(),
+        # Absolute (ambiguity-resolved) pseudorange per satellite, in meters.
+        # z_full is the full code pseudorange in seconds after N resolution;
+        # it still contains the receiver clock bias (as any raw pseudorange).
+        "pseudoranges_m": (z_full * C).tolist(),
         "elevations_deg": topo_el.tolist(),
         "azimuths_deg": topo_az.tolist(),
         "n_satellites": nsat,
@@ -829,6 +861,517 @@ def apvt_standard_ls(
 
 
 
+
+################################################ SATELLITE SELECTION POLICY ################################################
+
+def _auth_status_by_prn(auth_data: Any) -> Dict[int, Optional[bool]]:
+    """{prn: True (SAS-authenticated) | False (attempted and failed)} from the
+    SatelliteAuthenticator output (``prn_results``). PRNs that were skipped
+    (no ECS, public E6-C) are not in the map -> public satellites."""
+    out: Dict[int, Optional[bool]] = {}
+    data = auth_data
+    if isinstance(data, dict) and "prn_results" not in data:
+        for key in ("data", "outputs"):
+            inner = data.get(key)
+            if isinstance(inner, dict) and "prn_results" in inner:
+                data = inner
+                break
+            if isinstance(inner, dict) and "authentication_results" in inner:
+                data = inner["authentication_results"]
+                break
+    for r in (data.get("prn_results") if isinstance(data, dict) else None) or []:
+        try:
+            prn = int(r.get("prn"))
+        except (TypeError, ValueError):
+            continue
+        if r.get("delta_meters") is None:
+            continue                      # skipped -> no verdict
+        out[prn] = bool(r.get("authenticated"))
+    return out
+
+
+def _select_pvt_satellites(
+    prns: List[int],
+    cn0: List[float],
+    elevations: Dict[int, float],
+    auth_status: Dict[int, Optional[bool]],
+    policy: str,
+    min_el_deg: float,
+    min_sats: int,
+    logger=print,
+    manual_prns: Optional[List[int]] = None,
+    fill_target: int = 0,
+) -> Dict[str, Any]:
+    """Apply the satellite selection policy on the gated E1-B measurements.
+
+    Common step: drop satellites under the elevation mask (when elevations
+    are known). Then:
+      all                 keep everything (legacy behaviour)
+      authenticated_first authenticated PRNs, then public PRNs (never one
+                          that FAILED the SAS test) by elevation desc, C/N0
+                          desc: all of them when ``fill_target`` is 0, else
+                          until ``max(fill_target, min_sats)`` satellites
+      authenticated_only  authenticated PRNs only; error if < min_sats
+      manual              exactly ``manual_prns``, elevation mask NOT
+                          applied (an explicit selection may include low
+                          satellites on purpose); error if < min_sats
+    Returns {"prns", "roles" {prn: auth|fill|all}, "excluded" [(prn, why)],
+    "error"}; order of ``prns`` follows the input order.
+    """
+    cn0_by = {p: (c if c is not None else -1.0) for p, c in zip(prns, cn0)}
+    excluded: List[Tuple[int, str]] = []
+    cand: List[int] = []
+    for p in prns:
+        el = elevations.get(p)
+        if policy != "manual" and el is not None and el < min_el_deg:
+            excluded.append((p, f"elevation {el:.1f} deg < {min_el_deg:.0f} deg"))
+            continue
+        cand.append(p)
+
+    roles: Dict[int, str] = {}
+    if policy == "all":
+        for p in cand:
+            roles[p] = "auth" if auth_status.get(p) else "all"
+        chosen = cand
+    elif policy == "manual":
+        wanted = set(manual_prns or [])
+        chosen = [p for p in cand if p in wanted]
+        for p in cand:
+            if p not in wanted:
+                excluded.append((p, "not selected"))
+        for p in chosen:
+            roles[p] = "auth" if auth_status.get(p) else "all"
+            el = elevations.get(p)
+            if el is not None and el < min_el_deg and logger:
+                logger(f"  E{p:02d}: elevation {el:.1f} deg < {min_el_deg:.0f} deg mask, "
+                       f"kept (manual selection)")
+        missing = sorted(wanted - set(prns))
+        if missing:
+            excluded.extend((p, "selected but no usable E1-B measurement") for p in missing)
+        if len(chosen) < min_sats:
+            return {"prns": chosen, "roles": roles, "excluded": excluded,
+                    "error": f"Manual selection has {len(chosen)} usable satellites < {min_sats}"}
+    else:
+        chosen = [p for p in cand if auth_status.get(p) is True]
+        for p in chosen:
+            roles[p] = "auth"
+        failed = [p for p in cand if auth_status.get(p) is False]
+        for p in failed:
+            excluded.append((p, "SAS authentication FAILED"))
+        if policy == "authenticated_only":
+            for p in cand:
+                if p not in chosen and p not in failed:
+                    excluded.append((p, "public (policy authenticated_only)"))
+            if len(chosen) < min_sats:
+                return {"prns": chosen, "roles": roles, "excluded": excluded,
+                        "error": f"Insufficient authenticated satellites: "
+                                 f"{len(chosen)} < {min_sats}"}
+        else:  # authenticated_first
+            public = [p for p in cand if auth_status.get(p) is None]
+            public.sort(key=lambda p: (-(elevations[p] if elevations.get(p) is not None
+                                         else -1.0), -cn0_by[p]))
+            stop_at = max(int(fill_target), min_sats) if fill_target and fill_target > 0 else None
+            for p in public:
+                if stop_at is not None and len(chosen) >= stop_at:
+                    excluded.append((p, f"public, not needed (fill target {stop_at} reached)"))
+                    continue
+                chosen.append(p)
+                roles[p] = "fill"
+        chosen = [p for p in prns if p in chosen]   # keep input order
+    n_auth = sum(1 for p in chosen if roles.get(p) == "auth")
+    logger(f"Satellite policy '{policy}': {len(chosen)} used "
+           f"({n_auth} authenticated, {len(chosen) - n_auth} public) "
+           f"{[f'E{p:02d}/{roles.get(p)}' for p in chosen]}"
+           + (f"; excluded {[f'E{p:02d}' for p, _ in excluded]}" if excluded else ""))
+    return {"prns": chosen, "roles": roles, "excluded": excluded, "error": None}
+
+
+################################################ APL (Authentication Protection Level) ################################################
+
+def _extract_e6_measurements(
+    corr: Dict[str, Any],
+    prn_filter: List[int],
+    fs_hz: float,
+    min_ppsp_db: float,
+    min_cn0_dbhz: float,
+    source: str = "AUTO",
+) -> Tuple[List[int], List[float], Dict[int, str]]:
+    """Pick one E6 code phase per PRN from the correlator output.
+
+    ``source``: "E6C" → only ECS-encrypted E6-C detections (the strictly
+    authenticated set of [Ramírez 2026]); "E6B" → public E6-B; "AUTO" → the E6-C
+    set when it has ≥4 usable satellites, otherwise the E6-B set. The two are
+    never mixed: E6-C is measured at the ECS epoch (~0.7 s into the snapshot)
+    and E6-B at the crop start, so a mixed set would carry the range-rate
+    drift between epochs (hundreds of metres). Same PPSP / C/N0 gates as the
+    E1B path. Code phases are wrapped to the 1 ms E6 primary-code period,
+    seconds; the returned mode map says which signal each PRN came from.
+    """
+    e6 = [r for r in corr.get("e6_results", []) if "error" not in r and r.get("prn") is not None]
+    by_sig: Dict[str, Dict[int, Dict[str, Any]]] = {"E6B": {}, "E6C": {}}
+    for r in e6:
+        sig = r.get("signal")
+        if sig == "E6C" and not str(r.get("mode", "")).lower().startswith("encrypted"):
+            continue   # E6C correlated with the public code: not a separate measurement
+        if sig not in by_sig:
+            continue
+        by_sig[sig][int(r["prn"])] = r
+
+    def _collect(sig: str) -> Tuple[List[int], List[float]]:
+        prns: List[int] = []
+        cps: List[float] = []
+        for prn in prn_filter:
+            r = by_sig[sig].get(prn)
+            if r is None:
+                continue
+            if r.get("ppsp_db", 99.0) < min_ppsp_db or r.get("cn0_dbhz", 0.0) < min_cn0_dbhz:
+                continue
+            # E6C peaks are relative to the ACAS window start (cp_est): use the
+            # absolute index the correlator already provides; E6B searches from 0.
+            peak = (r.get("abs_peak_index") if sig == "E6C" else None)
+            if peak is None:
+                peak = r.get("peak_index_interp", r.get("peak_index"))
+            if peak is None:
+                continue
+            prns.append(prn)
+            cps.append((float(peak) / fs_hz) % GAL_E6_CODE_PERIOD_S)
+        return prns, cps
+
+    if source == "E6C":
+        order = ["E6C"]
+    elif source == "E6B":
+        order = ["E6B"]
+    else:
+        order = ["E6C", "E6B"]
+    for sig in order:
+        prns, cps = _collect(sig)
+        if len(prns) >= 4 or sig == order[-1]:
+            return prns, cps, {p: ("ECS" if sig == "E6C" else "E6B") for p in prns}
+    return [], [], {}
+
+
+def _compute_apl(
+    pr_e1: Dict[str, Any],
+    prn_list_e1: List[int],
+    corr: Dict[str, Any],
+    ephemerides: List[Dict],
+    fs_hz: float,
+    tropo_cfg: Optional[Dict[str, Any]],
+    min_ppsp_db: float,
+    min_cn0_dbhz: float,
+    pfa: float = 1e-3,
+    e6_source: str = "AUTO",
+    el_min_deg: float = 10.0,
+    mask_e6_subset: bool = True,
+) -> Dict[str, Any]:
+    """APL of the E1 solution + SAS contribution from a second PVT on E6.
+
+    The E6 solution (x_E6) is seeded with the E1 solution (position and
+    coarse time) so the 1 ms E6 ambiguities resolve directly; satellites under
+    ``el_min_deg`` are dropped from the E6 subset as in [Ramírez 2026] (6.3.1) unless
+    ``mask_e6_subset`` is False (manual selection: the E6 subset is exactly
+    the chosen satellites; ``el_min_deg`` then only floors the weights). The
+    sigma budget is the SatelliteAuthenticator one (same keys as its config)
+    so both tests share one error model. Never raises: on any failure the E1
+    WLS APL is still returned with ``apl_status`` explaining the fallback.
+    """
+    from utils.apl import compute_sas_apl, DEFAULT_SIGMA_BUDGET
+
+    # σ budget from the authenticator block config (falls back to Table 1)
+    budget = dict(DEFAULT_SIGMA_BUDGET)
+    try:
+        auth_cfg = _load_config("SatelliteAuthenticator") or {}
+        for k in budget:
+            if auth_cfg.get(k) not in (None, ""):
+                budget[k] = coerce_float(auth_cfg.get(k), budget[k])
+    except Exception:
+        pass
+
+    lat, lon, _h = pr_e1["llh"]
+    el1 = list(pr_e1.get("elevations_deg") or [])
+    az1 = list(pr_e1.get("azimuths_deg") or [])
+    x_e1 = list(pr_e1["xyz"])
+
+    # ── E6 subset and second solution ─────────────────────────────────
+    e6_prns, e6_cps, e6_modes = _extract_e6_measurements(
+        corr, prn_list_e1, fs_hz, min_ppsp_db, min_cn0_dbhz, e6_source)
+    # elevation mask (from the E1 geometry: same receiver, same epoch)
+    el_by_prn = {p: el1[i] for i, p in enumerate(prn_list_e1) if i < len(el1)}
+    if mask_e6_subset:
+        keep = [i for i, p in enumerate(e6_prns) if el_by_prn.get(p, 90.0) >= el_min_deg]
+        e6_prns = [e6_prns[i] for i in keep]
+        e6_cps = [e6_cps[i] for i in keep]
+    _debug(f"APL: E6 subset ({e6_source}) → {len(e6_prns)} sats "
+           f"{[f'E{p:02d}/{e6_modes[p]}' for p in e6_prns]} "
+           + (f"(el ≥ {el_min_deg:.0f}°)" if mask_e6_subset else "(manual selection, no mask)"))
+
+    pr_e6: Dict[str, Any] = {"success": False, "error": "no E6 subset"}
+    if len(e6_prns) >= 4:
+        try:
+            pr_e6 = ct_prange(
+                np.array(e6_cps), e6_prns, ephemerides,
+                pr_e1["total_time_sec"], (lat, lon, _h),
+                code_period_ms=GAL_E6_CODE_PERIOD_MS,
+                fix_time=(len(e6_prns) < 5),
+                tropo_cfg=tropo_cfg,
+            )
+        except Exception as exc:
+            pr_e6 = {"success": False, "error": str(exc)}
+        if pr_e6.get("success"):
+            _l6 = pr_e6["llh"]
+            _debug(f"APL: E6 solution ({len(e6_prns)} sats) = ({_l6[0]:.6f}°, {_l6[1]:.6f}°, "
+                   f"{_l6[2]:.1f} m)  RMS={pr_e6['rms_m']:.1f} m  PDOP={pr_e6['PDOP']:.1f}")
+        else:
+            _debug(f"APL: E6 solution failed: {pr_e6.get('error', pr_e6.get('rms_m'))}")
+    else:
+        _debug(f"APL: only {len(e6_prns)} E6 measurements — SAS bias not computable, "
+               f"reporting the E1 WLS protection level only")
+
+    e6_ok = bool(pr_e6.get("success"))
+    apl = compute_sas_apl(
+        el1, az1,
+        pr_e6.get("elevations_deg") if e6_ok else None,
+        pr_e6.get("azimuths_deg") if e6_ok else None,
+        x_e1, pr_e6.get("xyz") if e6_ok else None,
+        lat, lon, pfa=pfa, sigma_budget=budget, el_min_deg=el_min_deg,
+    )
+    apl["sigma_budget"] = budget
+    apl["e6_source"] = e6_source
+    apl["apl_e6_prns"] = [f"E{p:02d}/{e6_modes[p]}" for p in e6_prns] if e6_ok else []
+    apl["e6_all_ecs"] = e6_ok and all(e6_modes[p] == "ECS" for p in e6_prns)
+    if e6_ok:
+        apl["x_e6_llh"] = list(pr_e6["llh"])
+        apl["x_e6_rms_m"] = pr_e6["rms_m"]
+        apl["x_e6_pdop"] = pr_e6["PDOP"]
+        verdict = "AUTHENTICATED" if apl["position_authenticated"] else "NOT AUTHENTICATED"
+        crypto = "ECS" if apl["e6_all_ecs"] else "E6B public / mixed — not cryptographic"
+        apl["apl_status"] = (f"{verdict}: d_SAS,H={apl['d_sas_h_m']:.2f} m "
+                             f"{'<' if apl['position_authenticated'] else '≥'} "
+                             f"PL_SAS,H={apl['pl_sas_h_m']:.2f} m → APL_H={apl['apl_h_m']:.2f} m "
+                             f"(K={apl['K']:.2f}, {crypto})")
+    else:
+        apl["apl_status"] = (f"E1 WLS only: APL_H={apl['apl_h_m']:.2f} m, "
+                             f"APL_V={apl['apl_v_m']:.2f} m (K={apl['K']:.2f}); "
+                             f"E6: {pr_e6.get('error', 'unavailable')}")
+    _debug(f"APL: {apl['apl_status']}")
+    return apl
+
+
+def _generate_pvt_map(
+    lat: float, lon: float, alt: float,
+    ref_lat: float, ref_lon: float, ref_alt: float,
+    error_m: Optional[float],
+    per_satellite: List[Dict[str, Any]],
+    pr_result: Dict[str, Any],
+    target_dt_iso: str,
+    output_dir: Path,
+    apl: Optional[Dict[str, Any]] = None,
+) -> Optional[str]:
+    """Write a self-contained HTML page: OSM map with the computed position
+    (and the reference, when configured) + solution panel + per-satellite
+    pseudorange table. Returns the file path, or None on failure (the PVT
+    result itself is never blocked by a plotting problem)."""
+    try:
+        import plotly.graph_objects as go
+        from utils.apl import geodesic_circle
+
+        has_ref = (ref_lat != 0.0 or ref_lon != 0.0)
+        apl = apl or {}
+        apl_h = apl.get("apl_h_m")
+        pl_sas = apl.get("pl_sas_h_m")
+        x_e6 = apl.get("x_e6_llh")
+        auth = apl.get("position_authenticated")
+        # Nominal (green) / spoofing-or-not-authenticable (red) as in the
+        # [Ramírez 2026] figures 3.1 / 4.4 / 4.5; grey when the SAS bias is unavailable.
+        # Palette that reads on satellite imagery (same as the monitor): APL
+        # nominal yellow / not authenticated red, SAS terms blue, PVT magenta.
+        if auth is True:
+            apl_rgb, apl_label = "79,216,255", "APL (nominal)"
+        elif auth is False:
+            apl_rgb, apl_label = "255,45,45", "APL (NOT authenticated)"
+        else:
+            apl_rgb, apl_label = "79,216,255", "APL (E1 WLS, no E6)"
+        pvt_color = "#4fd8ff"                     # E1 nominal solution: sky blue
+        sas_hex, sas_rgb = "#1f77ff", "31,119,255"   # SAS terms: blue
+        ref_color = "#ff1a1a"                     # reference antenna: red dot on top
+        fig = go.Figure()
+
+        # ── APL circle around the (E1) solution ─────────────────────────
+        if apl_h:
+            c = geodesic_circle(lat, lon, apl_h)
+            fig.add_trace(go.Scattermap(
+                lat=c["lat"], lon=c["lon"], mode="lines", fill="toself",
+                fillcolor=f"rgba({apl_rgb},0.22)",
+                line=dict(width=3, color=f"rgb({apl_rgb})"),
+                name=f"{apl_label} = {apl_h:.1f} m", hoverinfo="name",
+            ))
+            # radius tick, like the "APL" spoke in the reference figures
+            r_pt = geodesic_circle(lat, lon, apl_h, n=8)
+            fig.add_trace(go.Scattermap(
+                lat=[lat, r_pt["lat"][1]], lon=[lon, r_pt["lon"][1]], mode="lines+text",
+                line=dict(width=1.5, color=f"rgb({apl_rgb})"),
+                text=["", f"APL {apl_h:.1f} m"], textposition="top right",
+                textfont=dict(color=f"rgb({apl_rgb})", size=12),
+                hoverinfo="skip", showlegend=False,
+            ))
+        # ── PL_SAS circle around the E6 solution + δ_SAS segment ────────
+        if x_e6 and pl_sas:
+            c6 = geodesic_circle(x_e6[0], x_e6[1], pl_sas)
+            fig.add_trace(go.Scattermap(
+                lat=c6["lat"], lon=c6["lon"], mode="lines", fill="toself",
+                fillcolor=f"rgba({sas_rgb},0.15)",
+                line=dict(width=2.5, color=sas_hex),
+                name=f"PL_SAS = {pl_sas:.1f} m", hoverinfo="name",
+            ))
+            fig.add_trace(go.Scattermap(
+                lat=[x_e6[0]], lon=[x_e6[1]], mode="markers",
+                marker=dict(size=14, color=sas_hex),
+                name="Position (E6-C)",
+                hovertemplate=(f"Position (E6-C) ({', '.join(apl.get('apl_e6_prns', []))})"
+                               f"<br>lat {x_e6[0]:.6f}°<br>lon {x_e6[1]:.6f}°"
+                               f"<br>alt {x_e6[2]:.1f} m<br>δ_SAS to PVT {apl.get('d_sas_h_m', 0):.1f} m<extra></extra>"),
+            ))
+
+        # Points only, named in the legend: "PVT" is not written on the map
+        # because PVT also covers time and velocity — the dot is the position
+        # solved from the E1-B code phases.
+        fig.add_trace(go.Scattermap(
+            lat=[lat], lon=[lon], mode="markers",
+            marker=dict(size=17, color=pvt_color),
+            name="Position (E1-B)",
+            hovertemplate=(f"Position (E1-B)<br>lat {lat:.6f}°<br>lon {lon:.6f}°"
+                           f"<br>alt {alt:.1f} m<extra></extra>"),
+        ))
+        if has_ref:
+            # Ground truth (antenna) as a red dot, added LAST so it stays on
+            # top of every circle and marker.
+            fig.add_trace(go.Scattermap(
+                lat=[ref_lat], lon=[ref_lon], mode="markers",
+                marker=dict(size=13, color=ref_color),
+                name="Ground truth",
+                hovertemplate=(f"Ground truth (antenna)<br>lat {ref_lat:.6f}°<br>lon "
+                               f"{ref_lon:.6f}°<br>alt {ref_alt:.1f} m<extra></extra>"),
+            ))
+        # zoom so the APL circle (or the error line) fits the 520 px map
+        _span_m = max(float(apl_h or 0.0) * 2.4, float(error_m or 0.0) * 1.5, 120.0)
+        _zoom = max(min(16.5 - math.log2(_span_m / 150.0), 18.0), 3.0)
+        # Base map: CARTO tiles (keyless; tile.openstreetmap.org now returns
+        # 403 to file:// pages under its usage policy). Buttons switch style.
+        _styles = [("Satellite", "satellite-streets"), ("Streets", "carto-voyager"),
+                   ("Light", "carto-positron")]
+        fig.update_layout(
+            map=dict(style=_styles[0][1],
+                     center=dict(lat=(lat + ref_lat) / 2 if has_ref else lat,
+                                 lon=(lon + ref_lon) / 2 if has_ref else lon),
+                     zoom=_zoom if apl_h else (15 if (error_m or 0) < 2000 else 11)),
+            margin=dict(l=0, r=0, t=0, b=0), height=520,
+            legend=dict(x=0.01, y=0.99, bgcolor="rgba(255,255,255,.85)"),
+            updatemenus=[dict(
+                type="buttons", direction="right", x=0.99, y=0.01,
+                xanchor="right", yanchor="bottom", showactive=True,
+                bgcolor="rgba(255,255,255,.85)", font=dict(size=11),
+                buttons=[dict(label=lbl, method="relayout",
+                              args=[{"map.style": sty}]) for lbl, sty in _styles],
+            )],
+        )
+        map_html = fig.to_html(include_plotlyjs="cdn", full_html=False,
+                               config={"displayModeBar": True})
+
+        rows = "".join(
+            f"<tr><td>E{s['prn']:02d}</td>"
+            f"<td>{s['pseudorange_m']:,.1f}</td>"
+            f"<td>{s['residual_m']:+.2f}</td>"
+            f"<td>{s['elevation_deg']:.1f}</td>"
+            f"<td>{s['azimuth_deg']:.1f}</td></tr>"
+            for s in per_satellite)
+        stats = [
+            ("Latitude", f"{lat:.6f}°"), ("Longitude", f"{lon:.6f}°"),
+            ("Altitude", f"{alt:.1f} m"),
+            ("Clock bias", f"{pr_result.get('clock_bias_ns', 0):,.0f} ns"),
+            ("PDOP", f"{pr_result.get('PDOP', float('nan')):.2f}"),
+            ("RMS residual", f"{pr_result.get('rms_m', float('nan')):.2f} m"),
+        ]
+        if error_m is not None:
+            stats.append(("Error vs reference", f"{error_m:.1f} m"))
+        stat_html = "".join(
+            f"<div class='stat'><span>{k}</span><b>{v}</b></div>" for k, v in stats)
+
+        # ── APL panel ───────────────────────────────────────────────────
+        apl_html = ""
+        if apl_h:
+            apl_stats = [("APL horizontal", f"{apl_h:.1f} m"),
+                         ("APL vertical", f"{apl.get('apl_v_m', float('nan')):.1f} m"),
+                         ("K (P_fa)", f"{apl.get('K', float('nan')):.2f} ({apl.get('pfa', 0):g})")]
+            if x_e6:
+                apl_stats += [("PL_SAS,H", f"{pl_sas:.1f} m"),
+                              ("d_SAS,H", f"{apl.get('d_sas_h_m', 0):.1f} m"),
+                              ("Margin m_H", f"{apl.get('margin_h_m', 0):+.1f} m"),
+                              ("E6 subset", ", ".join(apl.get("apl_e6_prns", [])) or "—")]
+            else:
+                apl_stats += [("APL_H,WLS (E1)", f"{apl.get('apl_h_wls_m', 0):.1f} m"),
+                              ("E6 solution", "not available")]
+            if auth is True:
+                badge = "<span class='badge ok'>POSITION AUTHENTICATED</span>"
+            elif auth is False:
+                badge = "<span class='badge bad'>NOT AUTHENTICATED — d_SAS ≥ PL_SAS</span>"
+            else:
+                badge = "<span class='badge na'>NO SAS VERDICT (E1 WLS bound only)</span>"
+            if x_e6 and not apl.get("e6_all_ecs"):
+                badge += " <span class='badge na'>E6 subset not fully ECS-encrypted</span>"
+            apl_html = (
+                "<div class='card'><div class='hdr'>Authentication Protection Level "
+                f"<small>(Ramírez 2026, SAS)</small> {badge}</div><div class='stats'>"
+                + "".join(f"<div class='stat'><span>{k}</span><b>{v}</b></div>"
+                          for k, v in apl_stats)
+                + "</div></div>")
+
+        html = f"""<!DOCTYPE html><html><head><meta charset="utf-8">
+<title>SASlib PVT — {lat:.5f}, {lon:.5f}</title>
+<style>
+ body{{font-family:'Segoe UI',Roboto,Arial,sans-serif;margin:0;background:#f3f6f8;color:#2c3e50}}
+ .wrap{{max-width:1060px;margin:0 auto;padding:22px}}
+ h1{{font-size:19px;margin:0 0 4px}} .sub{{color:#5d6d7e;font-size:12.5px;margin:0 0 14px}}
+ .card{{background:#fff;border:1px solid #dde3e8;border-radius:12px;box-shadow:0 1px 2px rgba(44,62,80,.06);
+       overflow:hidden;margin-bottom:16px}}
+ .stats{{display:flex;flex-wrap:wrap;gap:0;border-bottom:1px solid #dde3e8}}
+ .stat{{flex:1 1 130px;padding:12px 16px;border-right:1px solid #eef2f5}}
+ .stat span{{display:block;font-size:10.5px;text-transform:uppercase;letter-spacing:.05em;color:#95a5a6}}
+ .stat b{{font-size:15px;font-variant-numeric:tabular-nums}}
+ table{{width:100%;border-collapse:collapse;font-size:13px}}
+ th,td{{padding:8px 14px;text-align:right;font-variant-numeric:tabular-nums}}
+ th:first-child,td:first-child{{text-align:left}}
+ th{{background:#f3f6f8;color:#5d6d7e;font-size:11px;text-transform:uppercase;letter-spacing:.04em}}
+ tr+tr td{{border-top:1px solid #eef2f5}}
+ .hdr{{padding:12px 16px;font-weight:600;font-size:14px;border-bottom:1px solid #dde3e8}}
+ .hdr small{{color:#95a5a6;font-weight:400}}
+ .badge{{display:inline-block;margin-left:8px;padding:2px 9px;border-radius:999px;font-size:11px;
+        font-weight:600;letter-spacing:.03em;vertical-align:middle}}
+ .badge.ok{{background:#e9f7ef;color:#1e8449;border:1px solid #a9dfbf}}
+ .badge.bad{{background:#fdedec;color:#c0392b;border:1px solid #f1948a}}
+ .badge.na{{background:#f2f3f4;color:#5d6d7e;border:1px solid #d5d8dc}}
+</style></head><body><div class="wrap">
+<h1>SASlib · Snapshot PVT</h1>
+<p class="sub">{target_dt_iso} · {len(per_satellite)} satellites ·
+ <a href="https://www.google.com/maps?q={lat:.6f},{lon:.6f}">Google Maps</a> ·
+ <a href="https://www.openstreetmap.org/?mlat={lat:.6f}&mlon={lon:.6f}#map=15/{lat:.6f}/{lon:.6f}">OpenStreetMap</a></p>
+<div class="card"><div class="stats">{stat_html}</div>{map_html}</div>
+{apl_html}
+<div class="card"><table>
+<tr><th>Satellite</th><th>Pseudorange (m)</th><th>Residual (m)</th><th>Elevation (°)</th><th>Azimuth (°)</th></tr>
+{rows}</table></div>
+</div></body></html>"""
+
+        output_dir = Path(output_dir)
+        output_dir.mkdir(parents=True, exist_ok=True)
+        ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        out = output_dir / f"pvt_map_{ts}.html"
+        out.write_text(html, encoding="utf-8")
+        return str(out)
+    except Exception as exc:
+        _debug(f"PVT map generation failed (non-fatal): {exc}")
+        return None
+
+
 def _run_pipeline_legacy(
     callback_status=None,
     callback_result=None,
@@ -857,15 +1400,40 @@ def _run_pipeline_legacy(
 
     # ── Load configuration ──────────────────────────────────────────────
     config = load_config()
-    use_auth_only = coerce_bool(config.get("use_authenticated_only", True))
+    use_auth_only = coerce_bool(config.get("use_authenticated_only", False))
+    # Satellite selection policy (see _select_pvt_satellites):
+    #   all                 every measurement that passes the gates (legacy)
+    #   authenticated_first SAS-authenticated PRNs first, public ones (never a
+    #                       failed one) added by elevation until min_satellites
+    #   authenticated_only  only SAS-authenticated PRNs (fails if < min_satellites)
+    sat_policy = str(config.get("pvt_satellite_policy", "all")).strip().lower() or "all"
+    # authenticated_first: how many satellites to reach with public fill-ins
+    # (0 = every usable public satellite, best geometry; N = stop at N so the
+    # authenticated set carries more weight)
+    fill_target = coerce_int(config.get("pvt_fill_target", 0))
+    if use_auth_only and sat_policy == "all":
+        sat_policy = "authenticated_only"      # legacy flag -> strict policy
+    # manual: explicit PRN list (monitor "recompute with these satellites")
+    _raw_manual = config.get("pvt_prn_list", "")
+    if isinstance(_raw_manual, str):
+        manual_prns = [int(x) for x in _raw_manual.replace("+", ",").split(",") if x.strip().isdigit()]
+    else:
+        manual_prns = [int(x) for x in (_raw_manual or [])]
     min_sats = coerce_int(config.get("min_satellites", 4))
     min_el = coerce_float(config.get("min_elevation_deg", 5.0))
     min_ppsp_db = coerce_float(config.get("min_ppsp_db", 3.0))
     min_cn0_dbhz = coerce_float(config.get("min_cn0_dbhz", 38.0))
-    ref_lat = coerce_float(config.get("reference_latitude", 41.5007))
-    ref_lon = coerce_float(config.get("reference_longitude", 2.1136))
-    ref_alt = coerce_float(config.get("reference_altitude", 0.0))
+    ref_lat = coerce_float(config.get("reference_latitude", REFERENCE_LATITUDE))
+    ref_lon = coerce_float(config.get("reference_longitude", REFERENCE_LONGITUDE))
+    ref_alt = coerce_float(config.get("reference_altitude", REFERENCE_ALTITUDE_M))
     autonomous_mode = coerce_bool(config.get("autonomous_mode", False))
+    tropo_model = str(config.get("tropo_model", "saastamoinen_niell")).lower()
+    weather_assisted = coerce_bool(config.get("weather_assisted", True))
+    # Authentication Protection Level (Ramírez 2026, see utils/apl.py)
+    apl_enabled = coerce_bool(config.get("apl_enabled", True))
+    apl_pfa = coerce_float(config.get("apl_pfa", 1e-3))
+    apl_e6_source = str(config.get("apl_e6_source", "auto")).strip().upper() or "AUTO"
+    apl_min_el = coerce_float(config.get("apl_min_elevation_deg", 10.0))
 
     report_status("Starting Snapshot PVT …", 0.05)
 
@@ -873,6 +1441,7 @@ def _run_pipeline_legacy(
     corr = kwargs.get("correlation_results", {})
     eph_data = kwargs.get("ephemerides_data", {})
     almanac_visible = kwargs.get("almanac_visible_satellites", [])
+    auth_data = kwargs.get("authentication_results") or {}
 
     # Log almanac visible satellites (sorted by elevation from Almanac block)
     if almanac_visible:
@@ -946,13 +1515,15 @@ def _run_pipeline_legacy(
         if prn is None:
             continue
 
-        # ── Health check: reject unhealthy satellites ──
+        # ── Health check (E1-B bits of the I/NAV health word only) ──
         healthy_eph = [e for e in ephemerides
-                       if e["prn"] == prn and e.get("sv_health", 1) == 0]
+                       if e["prn"] == prn and e1b_healthy(e.get("sv_health", 1))]
         if not healthy_eph:
-            _debug(f"  PRN {prn} rejected: UNHEALTHY (no healthy ephemeris)")
+            _debug(f"  PRN {prn} rejected: UNHEALTHY (E1-B DVS/HS set in every ephemeris)")
             unhealthy_prns.append(prn)
             continue
+        if any(e.get("sv_health", 0) not in (0, 0.0) for e in healthy_eph):
+            _debug(f"  PRN {prn}: health word != 0 on another signal (E5a/E5b) - E1-B OK, kept")
 
         # Quality gate: reject weak detections
         ppsp = res.get("ppsp_db", 99.0)
@@ -1088,6 +1659,19 @@ def _run_pipeline_legacy(
     if alt_constraint is not None:
         _debug(f"Altitude-constrained mode: h_ref={alt_constraint:.1f}m "
                f"({nsat} sats, fix_time={use_fix_time})")
+    # ── Troposphere configuration (Saastamoinen+Niell standard; weather-
+    # assisted when a position is available and there is Internet) ────────
+    tropo_cfg: Dict[str, Any] = {"model": tropo_model,
+                                 "doy": float(target_dt.timetuple().tm_yday),
+                                 "met": None}
+    if tropo_model == "saastamoinen_niell" and weather_assisted:
+        from utils.troposphere import fetch_weather
+        tropo_cfg["met"] = fetch_weather(ref_lat, ref_lon, logger=_debug)
+    report_result("tropo_model", tropo_model)
+    report_result("tropo_met_source",
+                  (tropo_cfg["met"] or {}).get("source", "standard_atmosphere")
+                  if tropo_model == "saastamoinen_niell" else "goad_goodman")
+
     report_status("Running CT-PRange with code-period ambiguity resolution …", 0.5)
     pr_result = ct_prange(
         code_phases_s_arr, prn_list, ephemerides,
@@ -1095,10 +1679,74 @@ def _run_pipeline_legacy(
         code_period_ms=GAL_E1_CODE_PERIOD_MS,
         altitude_constraint_m=alt_constraint,
         fix_time=use_fix_time,
+        tropo_cfg=tropo_cfg,
     )
+
+    # ── 3) Satellite selection policy (second pass on a subset) ────────
+    # Pass 1 above used every gated measurement; its elevations drive the
+    # mask and the fill order. The subset is re-solved from the SAME seed
+    # (CT-Doppler / cold start), never from the pass-1 position.
+    auth_status = _auth_status_by_prn(auth_data)
+    pvt_all_solution = None
+    selection = _select_pvt_satellites(
+        prn_list, cn0_list,
+        elevations=({p: e for p, e in zip(prn_list, pr_result.get("elevations_deg") or [])}
+                    if pr_result.get("success") else {}),
+        auth_status=auth_status, policy=sat_policy,
+        min_el_deg=min_el, min_sats=min_sats, logger=_debug,
+        manual_prns=manual_prns, fill_target=fill_target,
+    )
+    report_result("satellite_policy", sat_policy)
+    if selection["excluded"]:
+        report_result("pvt_excluded", [f"E{p:02d}:{why}" for p, why in selection["excluded"]])
+    if selection["error"]:
+        report_status(selection["error"], 1.0)
+        report_result("pvt_status", "INSUFFICIENT_AUTHENTICATED")
+        return {"success": False, "error": selection["error"], "satellites_used": 0,
+                "satellite_policy": sat_policy}
+    if selection["prns"] != prn_list:
+        if pr_result.get("success"):
+            pvt_all_solution = {"llh": list(pr_result["llh"]), "prns": list(prn_list),
+                                "rms_m": pr_result["rms_m"], "PDOP": pr_result["PDOP"]}
+        keep = [prn_list.index(p) for p in selection["prns"]]
+        prn_list = [prn_list[i] for i in keep]
+        cn0_list = [cn0_list[i] for i in keep]
+        code_phases_s_arr = code_phases_s_arr[keep]
+        doppler_hz_arr = doppler_hz_arr[keep]
+        nsat = len(prn_list)
+        report_result("satellites_used", nsat)
+        report_result("prn_list", [f"E{p:02d}" for p in prn_list])
+        use_fix_time = (not dop_result["success"]) and nsat < 5
+        _debug(f"Policy '{sat_policy}': re-solving CT-PRange with {nsat} sats {prn_list}")
+        pr_sub = ct_prange(
+            code_phases_s_arr, prn_list, ephemerides,
+            ct_sec, ct_llh,
+            code_period_ms=GAL_E1_CODE_PERIOD_MS,
+            altitude_constraint_m=alt_constraint,
+            fix_time=use_fix_time,
+            tropo_cfg=tropo_cfg,
+        )
+        if pr_sub.get("success"):
+            pr_result = pr_sub
+        else:
+            _debug(f"Subset solution failed ({pr_sub.get('error', pr_sub.get('rms_m'))}); "
+                   f"keeping the all-satellites solution")
+            if pvt_all_solution:
+                prn_list = pvt_all_solution["prns"]
+                nsat = len(prn_list)
+    roles = selection["roles"]
+    authenticated_used = sum(1 for p in prn_list if roles.get(p) == "auth")
+    pvt_authenticated = bool(prn_list) and authenticated_used == len(prn_list)
+    report_result("authenticated_used", authenticated_used)
+    report_result("pvt_authenticated", pvt_authenticated)
 
     # ── Results ─────────────────────────────────────────────────────────
     gmaps_url = None
+    osm_url = None
+    map_file = None
+    err_m = None
+    per_satellite: List[Dict[str, Any]] = []
+    apl_result: Dict[str, Any] = {}
     if pr_result["success"]:
         lat, lon, alt = pr_result["llh"]
         report_status(
@@ -1123,14 +1771,79 @@ def _run_pipeline_legacy(
         _debug(f"Google Maps: {gmaps_url}")
 
         # Position error vs reference (if a reference is configured)
+        err_m = None
         if ref_lat != 0.0 or ref_lon != 0.0:
             ref_ecef = geod2cart((ref_lat, ref_lon, ref_alt))
             sol_ecef = np.array(pr_result["xyz"])
-            err_m = np.linalg.norm(sol_ecef - ref_ecef)
+            err_m = float(np.linalg.norm(sol_ecef - ref_ecef))
             report_result("position_error_m", err_m)
             _debug(f"Position error vs reference: {err_m:.1f} m")
         else:
             _debug("No reference position configured for error computation")
+
+        # ── Per-satellite table: absolute pseudorange + geometry ────────
+        _pr_m = pr_result.get("pseudoranges_m") or []
+        _res_m = pr_result.get("residuals_m") or []
+        _els = pr_result.get("elevations_deg") or []
+        _azs = pr_result.get("azimuths_deg") or []
+        per_satellite = [
+            {
+                "prn": int(p),
+                "pseudorange_m": float(_pr_m[k]) if k < len(_pr_m) else None,
+                "residual_m": float(_res_m[k]) if k < len(_res_m) else None,
+                "elevation_deg": float(_els[k]) if k < len(_els) else None,
+                "azimuth_deg": float(_azs[k]) if k < len(_azs) else None,
+                "cn0_dbhz": float(cn0_list[k]) if k < len(cn0_list) else None,
+                # policy role: auth (SAS-authenticated) | fill (public, added
+                # for geometry) | all (legacy policy) — and the SAS verdict
+                "role": roles.get(p, "all"),
+                "authenticated": auth_status.get(p),
+            }
+            for k, p in enumerate(prn_list)
+        ]
+        report_result("per_satellite", [
+            f"E{s['prn']:02d}: ρ={s['pseudorange_m']:,.1f} m "
+            f"(res {s['residual_m']:+.2f} m, el {s['elevation_deg']:.0f}°)"
+            for s in per_satellite if s["pseudorange_m"] is not None
+        ])
+        for s in per_satellite:
+            _debug(f"  E{s['prn']:02d}: pseudorange={s['pseudorange_m']:,.1f} m  "
+                   f"residual={s['residual_m']:+.2f} m  el={s['elevation_deg']:.1f}°  "
+                   f"az={s['azimuth_deg']:.1f}°")
+
+        # ── Authentication Protection Level (APL) ───────────────────────
+        # E1 WLS covariance → APL_H/V; second PVT on the E6 code phases →
+        # PL_SAS + bias d_SAS → APL_SAS and the position-level verdict.
+        if apl_enabled:
+            apl_result = _compute_apl(
+                pr_result, prn_list, corr, ephemerides, fs_hz, tropo_cfg,
+                min_ppsp_db, min_cn0_dbhz,
+                pfa=apl_pfa, e6_source=apl_e6_source, el_min_deg=apl_min_el,
+                mask_e6_subset=(sat_policy != "manual"),
+            )
+            for _k in ("apl_h_m", "apl_v_m", "apl_h_wls_m", "apl_v_wls_m",
+                       "pl_sas_h_m", "d_sas_h_m", "apl_sas_h_m", "margin_h_m",
+                       "position_authenticated", "apl_e6_prns", "apl_status"):
+                if _k in apl_result:
+                    report_result(_k, apl_result[_k])
+
+        # ── Map plot (coordinates + reference on OSM) ───────────────────
+        try:
+            from utils.execution_context import get_execution_context
+            _ctx = get_execution_context()
+            _plots_dir = (Path(_ctx.get_execution_results_dir("plots"))
+                          if _ctx.get_execution_id()
+                          else get_results_subdir("pvt"))
+        except Exception:
+            _plots_dir = get_results_subdir("pvt")
+        map_file = _generate_pvt_map(
+            lat, lon, alt, ref_lat, ref_lon, ref_alt, err_m,
+            [s for s in per_satellite if s["pseudorange_m"] is not None],
+            pr_result, str(target_dt.isoformat()), _plots_dir,
+            apl=apl_result or None)
+        if map_file:
+            report_result("map_file", map_file)
+            _debug(f"PVT map saved to: {map_file}")
     else:
         report_status(f"CT-PRange failed: {pr_result.get('error', pr_result.get('rms_m', '?'))}", 0.9)
         report_result("pvt_status", "FAILED")
@@ -1161,19 +1874,56 @@ def _run_pipeline_legacy(
             "ct_prange": {k: v for k, v in pr_result.items() if k != "success"},
             "pvt_success": pr_result["success"],
             "google_maps_url": gmaps_url if pr_result["success"] else None,
+            "satellite_policy": sat_policy,
+            "pvt_authenticated": pvt_authenticated,
+            "per_satellite": per_satellite,
+            "pvt_all_satellites_solution": pvt_all_solution,
+            "apl": apl_result or None,
         }, f, indent=2, default=_ser)
     report_result("json_output", str(json_path))
     report_status("PVT computation complete", 1.0)
 
+    _llh = pr_result.get("llh") if pr_result["success"] else None
     return {
         "success": pr_result["success"],
+        "pvt_status": "SUCCESS" if pr_result["success"] else "FAILED",
         "ct_doppler": dop_result,
         "ct_prange": pr_result,
         "satellites_used": nsat,
         "prn_list": prn_list,
         "autonomous_mode": cold_start,
+        # Flat solution fields (consumed by the schema result_display / UI)
+        "latitude_deg": _llh[0] if _llh else None,
+        "longitude_deg": _llh[1] if _llh else None,
+        "altitude_m": _llh[2] if _llh else None,
+        "clock_bias_ns": pr_result.get("clock_bias_ns") if pr_result["success"] else None,
+        "PDOP": pr_result.get("PDOP") if pr_result["success"] else None,
+        "rms_residual_m": pr_result.get("rms_m") if pr_result["success"] else None,
+        "position_error_m": err_m,
+        "per_satellite": per_satellite,
         "google_maps_url": gmaps_url,
+        "openstreetmap_url": osm_url,
+        "map_file": map_file,
         "json_output": str(json_path),
+        "target_datetime": target_dt.isoformat(),
+        # Satellite selection policy (authenticated_first / authenticated_only / all)
+        "satellite_policy": sat_policy,
+        "authenticated_used": authenticated_used,
+        "pvt_authenticated": pvt_authenticated,
+        "pvt_excluded": [f"E{p:02d}: {why}" for p, why in selection["excluded"]],
+        "pvt_all_satellites_solution": pvt_all_solution,
+        "reference_llh": ({"latitude_deg": ref_lat, "longitude_deg": ref_lon,
+                           "altitude_m": ref_alt}
+                          if (ref_lat != 0.0 or ref_lon != 0.0) else None),
+        # Authentication Protection Level (utils/apl.py); {} when disabled
+        "apl": apl_result,
+        "apl_h_m": apl_result.get("apl_h_m"),
+        "apl_v_m": apl_result.get("apl_v_m"),
+        "pl_sas_h_m": apl_result.get("pl_sas_h_m"),
+        "d_sas_h_m": apl_result.get("d_sas_h_m"),
+        "margin_h_m": apl_result.get("margin_h_m"),
+        "position_authenticated": apl_result.get("position_authenticated"),
+        "apl_status": apl_result.get("apl_status"),
     }
 
 
@@ -1186,7 +1936,8 @@ def run_pipeline(
     logger=print,
 ) -> Dict[str, Any]:
     """Schema-driven entry point.
-    consumes: ephemerides_data, correlation_results, almanac_visible_satellites
+    consumes: ephemerides_data, correlation_results, almanac_visible_satellites,
+              authentication_results (optional: satellite selection policy)
     produces: pvt_results
     """
     inputs = dict(inputs or {})
@@ -1194,11 +1945,14 @@ def run_pipeline(
         correlation_results=inputs.get("correlation_results", {}),
         ephemerides_data=inputs.get("ephemerides_data", {}),
         almanac_visible_satellites=inputs.get("almanac_visible_satellites", []),
+        authentication_results=inputs.get("authentication_results") or {},
     )
+    map_file = raw.get("map_file") if isinstance(raw, dict) else None
     return {
         "outputs": {
             "pvt_results": raw,
         },
+        "artifacts": {"plot": map_file} if map_file else {},
         "summary": {
             "success": raw.get("success") if isinstance(raw, dict) else False,
             "satellites_used": raw.get("satellites_used") if isinstance(raw, dict) else 0,

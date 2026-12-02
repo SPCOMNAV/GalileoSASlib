@@ -128,7 +128,7 @@ def query_ntp_server(server: str, timeout: float = 5.0) -> Tuple[Optional[float]
         sock.close()
         
         if len(response) < 48:
-            return None, None, f"Invalid response length: {len(response)}"
+            return None, None, None, f"Invalid response length: {len(response)}"
         
         # Extract transmit timestamp (bytes 40-47)
         # NTP timestamp: 32 bits for seconds, 32 bits for fraction
@@ -141,18 +141,18 @@ def query_ntp_server(server: str, timeout: float = 5.0) -> Tuple[Optional[float]
         # Calculate round-trip time and estimate local time at reception
         round_trip = local_time_after - local_time_before
         local_time_estimate = local_time_before + (round_trip / 2)
-        
+
         # Calculate offset: positive = local clock is behind NTP
         offset = ntp_timestamp - local_time_estimate
-        
-        return ntp_timestamp, offset, None
+
+        return ntp_timestamp, offset, round_trip, None
         
     except socket.timeout:
-        return None, None, f"Connection timeout to {server}"
+        return None, None, None, f"Connection timeout to {server}"
     except socket.gaierror as e:
-        return None, None, f"DNS resolution failed for {server}: {e}"
+        return None, None, None, f"DNS resolution failed for {server}: {e}"
     except Exception as e:
-        return None, None, f"Error querying {server}: {e}"
+        return None, None, None, f"Error querying {server}: {e}"
 
 
 def get_available_ntp_servers() -> List[Dict[str, str]]:
@@ -236,7 +236,7 @@ def _run_pipeline_legacy(config: Optional[Mapping[str, Any]] = None, **kwargs) -
     # Try to query the NTP server with retries
     last_error = None
     for attempt in range(retry_count):
-        ntp_timestamp, offset, error = query_ntp_server(ntp_server, timeout)
+        ntp_timestamp, offset, round_trip, error = query_ntp_server(ntp_server, timeout)
         
         if error is None and offset is not None:
             # Success!
@@ -256,9 +256,16 @@ def _run_pipeline_legacy(config: Optional[Mapping[str, Any]] = None, **kwargs) -
                 offset_readable = f"{offset/3600:.2f} hours"
             
             direction = "behind" if offset > 0 else "ahead of"
-            
+
             _debug(f"NTP sync successful. Local clock is {offset_readable} {direction} NTP time")
-            
+
+            # Honest bound of THIS sync's accuracy: the classic SNTP error
+            # bound is half the round-trip (asymmetric-path worst case).
+            sync_uncertainty_ms = (round_trip / 2.0) * 1000.0 if round_trip else None
+            if sync_uncertainty_ms is not None:
+                _debug(f"NTP round-trip {round_trip*1000:.1f} ms → time reference "
+                       f"uncertainty ±{sync_uncertainty_ms:.1f} ms")
+
             return {
                 "status": "success",
                 "message": f"Successfully synchronized with {ntp_server}",
@@ -270,6 +277,8 @@ def _run_pipeline_legacy(config: Optional[Mapping[str, Any]] = None, **kwargs) -
                 "offset_seconds": offset,
                 "offset_ms": offset_ms,
                 "offset_readable": offset_readable,
+                "round_trip_ms": round_trip * 1000.0 if round_trip else None,
+                "time_reference_uncertainty_ms": sync_uncertainty_ms,
                 "clock_status": f"Local clock is {offset_readable} {direction} NTP time",
             }
         
@@ -305,11 +314,15 @@ def run_pipeline(
     globals: Optional[Mapping[str, Any]] = None,
     logger=print,
 ) -> Dict[str, Any]:
-    """Schema-driven entry point. consumes=[], produces=[] — pure side-effect
-    block (NTP query) whose values are reported via summary/data only."""
+    """Schema-driven entry point.
+    consumes=[], produces=['time_reference_uncertainty_ms'] — the measured
+    accuracy bound of this NTP sync (round-trip/2), consumed by the
+    Uncertainty Estimation block as the receiver-clock term."""
     raw = _run_pipeline_legacy(config=config)
     return {
-        "outputs": {},
+        "outputs": {
+            "time_reference_uncertainty_ms": raw.get("time_reference_uncertainty_ms"),
+        },
         "summary": {
             "status": raw.get("status"),
             "ntp_server": raw.get("ntp_server"),

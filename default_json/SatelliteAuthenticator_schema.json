@@ -3,7 +3,8 @@
   "description": "Verifies signal authentication by comparing E1B and E6C code delays. Based on Galileo SAS paper (IEEE TAES 2023).",
   "consumes": [
     "correlation_results",
-    "ephemerides_data"
+    "ephemerides_data",
+    "bgd_meters"
   ],
   "produces": [
     "authentication_results"
@@ -122,8 +123,8 @@
       ]
     },
     {
-      "title": "Ionospheric Correction (NeQuick-G)",
-      "description": "Compensate the deterministic E1↔E6 ionospheric differential δI = I_E1·(f1²/f6²−1) (TAES 2023, Eq. 14/17-18). Uses the broadcast Galileo coefficients (RINEX GAL line) + satellite/receiver geometry via the NeQuick-G model. Only applies to the cross-band E1-B reference with auto-calibrate OFF.",
+      "title": "Ionospheric Correction",
+      "description": "Compensate the deterministic E1↔E6 ionospheric differential δI = I_E1·(f1²/f6²−1) (TAES 2023, Eq. 14/17-18). Source chain (Auto): dual-frequency iono-free measurement (E1B↔E6B) > IONEX TEC maps (UPC UQRG, chapman.upc.es) > NeQuick-G broadcast model. Exactly ONE source is applied per PRN; σ_iono follows the applied source unless set explicitly. Only applies to the cross-band E1-B reference with auto-calibrate OFF.",
       "fields": [
         {
           "id": "iono_correction",
@@ -131,19 +132,31 @@
           "type": "string",
           "component": "select",
           "width": 6,
-          "default": "off",
+          "default": "auto",
           "path": "iono_correction",
           "options": [
             {
-              "label": "Off (no iono correction)",
-              "value": "off"
+              "label": "Auto (iono-free > maps > NeQuick-G)",
+              "value": "auto"
+            },
+            {
+              "label": "Iono-free (dual-freq E1B/E6B)",
+              "value": "iono_free"
+            },
+            {
+              "label": "TEC maps (IONEX, UPC UQRG)",
+              "value": "maps"
             },
             {
               "label": "NeQuick-G (broadcast coeffs)",
               "value": "nequick"
+            },
+            {
+              "label": "Off (no iono correction)",
+              "value": "off"
             }
           ],
-          "help": "NeQuick-G: compute the per-PRN E1 slant ionospheric delay from the broadcast ai0/ai1/ai2 coefficients and the satellite geometry, then apply δI = I_E1·(f1²/f6²−1) to the expected E1↔E6 offset. Requires the 'nequick' package and ephemerides (satellite positions + GAL coeffs)."
+          "help": "Auto picks, per PRN, the best available source: (1) iono-free — I_E1 measured from the PUBLIC E1B↔E6B geometry-free combination (needs E6B correlated + calibrated HWB/BGD); (2) maps — UPC IonSAT UQRG 15-min global TEC maps, downloaded and interpolated at the pierce point (σ from the map's own RMS); (3) NeQuick-G — broadcast model (needs 'nequick' package + ephemerides). The applied source is recorded per PRN in the results."
         },
         {
           "id": "receiver_altitude_m",
@@ -158,7 +171,7 @@
             "step": 1,
             "placeholder": "0.0"
           },
-          "help": "Receiver geodetic altitude (WGS84) used by NeQuick. Lat/lon are taken from the snapshot filename. Minor effect on STEC."
+          "help": "Receiver geodetic altitude (WGS84) used by the iono chain. Lat/lon come from the snapshot filename, or from the ConfigInit estimated position when the filename has no coordinates. Minor effect on STEC."
         },
         {
           "id": "iono_e1_delay_m",
@@ -291,7 +304,8 @@
             "step": 0.5,
             "min": 0
           },
-          "help": "Ionospheric error E1. ~15m without correction, ~3.5m with NeQuick-G."
+          "help": "Ionospheric error E1. Leave UNSET (remove from config) to auto-match the applied source: iono-free → propagated code noise, maps → the map's own RMS (~0.5-1.5m), NeQuick-G → 3.5m, none → 15m. An explicit value here always wins.",
+          "optional": true
         },
         {
           "id": "sigma_mp_e1_m",

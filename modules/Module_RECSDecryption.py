@@ -1205,7 +1205,7 @@ def run_pipeline(
 ):
     """Schema-driven entry point.
     consumes: parsed_recs_files, recs_files, tesla_keys (svid_encrypted from globals)
-    produces: ecs_hex, ecs_path, gst_recs_start_s
+    produces: ecs_hex, ecs_path, gst_recs_start_s, ecs_candidates (each tagged with its PRN)
     """
     inputs = dict(inputs or {})
     g = dict(globals or {})
@@ -1244,31 +1244,48 @@ def run_pipeline(
                 f"(SDR records ~+2-3s late; SignalCorrelation keeps whichever correlates)",
             )
 
+    # The ECS is satellite-specific: decrypt one candidate set PER encrypted
+    # PRN (svid_encrypted may list several) and tag every candidate with its
+    # PRN so SignalCorrelation applies each ECS only to its own satellite.
+    enc_prns = [int(x) for x in str(svid_encrypted or "").replace("+", ",").split(",")
+                if x.strip().isdigit()]
+    if not enc_prns:
+        enc_prns = [None]
     candidates = []
     raw = None
-    for off in offsets:
-        cfg_i = dict(cfg)
-        if base_epoch is not None:
-            cfg_i["target_epoch_override"] = base_epoch + off
-        if off != offsets[0]:
-            cfg_i["save_ecs"] = False  # only persist the primary ECS to disk
-        raw_i = _run_pipeline_legacy(
-            config_overrides=cfg_i,
-            recs_enabled=bool(svid_encrypted),
-            recs_files=list(recs_list),
-            tesla_keys=inputs.get("tesla_keys"),
-        )
-        if raw is None:
-            raw = raw_i
-        md_i = raw_i.get("metadata", {}) if isinstance(raw_i, dict) else {}
-        ecs_i = md_i.get("ecs_hex_full")
-        if ecs_i:
-            candidates.append({
-                "offset_sec": off,
-                "ecs_hex": ecs_i,
-                "gst_recs_start_s": raw_i.get("gst_recs_start_s") if isinstance(raw_i, dict) else None,
-                "ecs_path": raw_i.get("full_ecs_path") if isinstance(raw_i, dict) else None,
-            })
+    for enc_prn in enc_prns:
+        for off in offsets:
+            cfg_i = dict(cfg)
+            if enc_prn is not None:
+                cfg_i["prn_encrypted_list"] = str(enc_prn)
+            if base_epoch is not None:
+                cfg_i["target_epoch_override"] = base_epoch + off
+            if off != offsets[0] or enc_prn != enc_prns[0]:
+                cfg_i["save_ecs"] = False  # only persist the primary ECS to disk
+            raw_i = _run_pipeline_legacy(
+                config_overrides=cfg_i,
+                recs_enabled=bool(svid_encrypted),
+                recs_files=list(recs_list),
+                tesla_keys=inputs.get("tesla_keys"),
+            )
+            if raw is None:
+                raw = raw_i
+            md_i = raw_i.get("metadata", {}) if isinstance(raw_i, dict) else {}
+            ecs_i = md_i.get("ecs_hex_full")
+            if ecs_i:
+                candidates.append({
+                    "prn": enc_prn,
+                    "offset_sec": off,
+                    "ecs_hex": ecs_i,
+                    "gst_recs_start_s": raw_i.get("gst_recs_start_s") if isinstance(raw_i, dict) else None,
+                    "ecs_path": raw_i.get("full_ecs_path") if isinstance(raw_i, dict) else None,
+                })
+    if enc_prns != [None]:
+        _have = sorted({c["prn"] for c in candidates})
+        console_log("RECSDecryption",
+                    f"ECS candidates per PRN: {len(candidates)} total for PRNs {_have}"
+                    + (f"; none for {sorted(set(enc_prns) - set(_have))}"
+                       if set(enc_prns) - set(_have) else ""))
 
     metadata = raw.get("metadata", {}) if isinstance(raw, dict) else {}
     # Primary = first candidate (legacy ecs_hex / gst_recs_start_s consumers).

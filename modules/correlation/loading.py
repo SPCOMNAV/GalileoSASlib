@@ -56,6 +56,9 @@ def load_samples_sc16_window(file: str, start_sample: int, num_samples: int):
     return iq / 32768.0
 
 
+_WARNED_CODE_LENGTHS: set = set()
+
+
 def load_chips_for_band(prn: int, band: str) -> np.ndarray:
     """
     Load spreading code chips for a given PRN and band.
@@ -91,6 +94,18 @@ def load_chips_for_band(prn: int, band: str) -> np.ndarray:
     try:
         hex_map = getattr(_sgs, dict_name)
         hex_string = hex_map[int(prn)]
+        # The tables hold code_length chips padded to whole hex digits
+        # (E6: 5115 chips -> 1279 hex; E1: 4092 -> 1023). A longer string means
+        # junk chips somewhere; if they sit at the start the replica is a
+        # rotated code and every code-phase measured with it is biased by that
+        # rotation (E6-B PRN 11/29 were 8 chips off on live data, 2026-09-16).
+        expected_hex = -(-code_length // 4)
+        if len(hex_string) != expected_hex and int(prn) not in _WARNED_CODE_LENGTHS:
+            _WARNED_CODE_LENGTHS.add(int(prn))
+            print(f"[correlation] WARNING: {band} code table entry for PRN {prn} has "
+                  f"{len(hex_string)} hex digits (expected {expected_hex}); its alignment "
+                  f"is unverified -> {band} code phases of PRN {prn} may be biased by "
+                  f"{(len(hex_string) - expected_hex) * 4} chips")
         chips = _sgs.hex_to_primary_code(hex_string, code_length)
     except (AttributeError, KeyError, ValueError) as exc:
         raise RuntimeError(f"{band} code not found for PRN {prn}") from exc

@@ -39,6 +39,12 @@ from utils.utils import (
 )
 from utils.time_galileo import GalileoTime
 from utils.execution_context import get_execution_context
+from utils.site import (
+    REFERENCE_LATITUDE,
+    REFERENCE_LONGITUDE,
+    REFERENCE_ALTITUDE_M,
+    http_timeout,
+)
 
 ################################################ CONSTANTS ################################################
 
@@ -119,10 +125,10 @@ class ESAWebFTPClient:
         """Login to ESA WebFTP. Returns True on success."""
         try:
             # Fetch login page first (may set initial cookies)
-            self._session.get(f"{ESA_WEBFTP_BASE}/login.html", timeout=self._timeout)
+            self._session.get(f"{ESA_WEBFTP_BASE}/login.html", timeout=http_timeout(read=self._timeout))
 
             data = {"username": username, "password": password}
-            r = self._session.post(ESA_WEBFTP_LOGIN, data=data, timeout=self._timeout)
+            r = self._session.post(ESA_WEBFTP_LOGIN, data=data, timeout=http_timeout(read=self._timeout))
 
             # On failure the response contains alert('Login failed: ...')
             if "Login failed" in r.text:
@@ -157,12 +163,12 @@ class ESAWebFTPClient:
             self._session.post(
                 ESA_WEBFTP_CHDIR,
                 data={"dir": remote_dir},
-                timeout=self._timeout,
+                timeout=http_timeout(read=self._timeout),
             )
 
             # Step 2: retrieve the directory listing via dir.html
             ESA_WEBFTP_DIR = f"{ESA_WEBFTP_BASE}/dir.html"
-            r = self._session.get(ESA_WEBFTP_DIR, timeout=self._timeout)
+            r = self._session.get(ESA_WEBFTP_DIR, timeout=http_timeout(read=self._timeout))
             if r.status_code != 200 or not r.text.strip():
                 return []
 
@@ -206,12 +212,12 @@ class ESAWebFTPClient:
             self._session.post(
                 ESA_WEBFTP_CHDIR,
                 data={"dir": parent_dir},
-                timeout=self._timeout,
+                timeout=http_timeout(read=self._timeout),
             )
 
             # Download using just the filename
             url = f"{ESA_WEBFTP_DOWNLOAD}/?download&filename={filename}"
-            r = self._session.get(url, timeout=120, stream=True)
+            r = self._session.get(url, timeout=http_timeout(read=120), stream=True)
             if r.status_code == 200 and len(r.content) > 100:
                 return r.content
             return None
@@ -222,7 +228,7 @@ class ESAWebFTPClient:
     def close(self):
         """Logout (best effort)."""
         try:
-            self._session.get(f"{ESA_WEBFTP_BASE}/logout.html", timeout=5)
+            self._session.get(f"{ESA_WEBFTP_BASE}/logout.html", timeout=http_timeout(read=5))
         except Exception:
             pass
 
@@ -406,6 +412,33 @@ def download_broadcast_ephemerides_esa(
 
 ################################################# DOWNLOAD: IGS BKG (fallback) ##########################################
 
+def _find_cached_rinex(target_dt: datetime, max_age_days: int = 1) -> Optional[Path]:
+    """Most recent RINEX NAV file left by earlier executions
+    (``executions/*/downloads/ephemerides/*.rnx``) whose day-of-year is within
+    ``max_age_days`` of ``target_dt``. Daily files are preferred over hourly
+    ones because they carry every PRN and the GAL iono coefficients."""
+    try:
+        from utils.utils import BASE_DIR as _base
+        candidates = list((_base / "executions").glob("*/downloads/ephemerides/*.rnx"))
+    except Exception:  # noqa: BLE001
+        return None
+    doy = GalileoTime.from_datetime(target_dt).day_of_year
+    year = target_dt.year
+    best: Optional[Path] = None
+    best_key = None
+    for f in candidates:
+        m = re.search(r"_R_(\d{4})(\d{3})\d{4}_(\d{2}[A-Z])_", f.name)
+        if not m or int(m.group(1)) != year:
+            continue
+        age = doy - int(m.group(2))
+        if age < 0 or age > max_age_days:
+            continue
+        key = (-age, 1 if m.group(3) == "01D" else 0, f.stat().st_mtime)
+        if best_key is None or key > best_key:
+            best, best_key = f, key
+    return best
+
+
 def download_broadcast_ephemerides_igs(
     target_datetime: datetime,
     output_dir: Path,
@@ -430,22 +463,25 @@ def download_broadcast_ephemerides_igs(
         y = dt_try.year
         d = GalileoTime.from_datetime(dt_try).day_of_year
 
-        # Standard IGS naming convention
-        fname = f"BRDC00IGS_R_{y}{d:03d}0000_01D_MN.rnx.gz"
-        url   = f"{base_url}/{y}/{d:03d}/{fname}"
-
-        try:
-            _debug(f"IGS BKG: trying {url}")
-            resp = requests.get(url, timeout=30, verify=True)
-            if resp.status_code == 200 and len(resp.content) > 100:
-                if day_offset > 0:
-                    _debug(f"No RINEX for DOY {doy:03d} on IGS, using DOY {d:03d} (−{day_offset}d)")
-                output_dir.mkdir(parents=True, exist_ok=True)
-                return _save_and_decompress(resp.content, fname, output_dir)
-            else:
-                _debug(f"IGS BKG: {resp.status_code} for DOY {d:03d}")
-        except Exception as e:
-            _debug(f"IGS BKG error for DOY {d:03d}: {e}")
+        # BKG publishes, for the CURRENT day, the near-real-time "world"
+        # combined broadcast files (BRDC00WRD_S_ streamed, BRDC00WRD_R_ rapid,
+        # refreshed during the day); the BRDC00IGS_R_ combination only appears
+        # the day after. Try them in that order for each day.
+        for product in ("BRDC00WRD_S", "BRDC00WRD_R", "BRDC00IGS_R"):
+            fname = f"{product}_{y}{d:03d}0000_01D_MN.rnx.gz"
+            url   = f"{base_url}/{y}/{d:03d}/{fname}"
+            try:
+                _debug(f"IGS BKG: trying {url}")
+                resp = requests.get(url, timeout=http_timeout(read=30), verify=True)
+                if resp.status_code == 200 and len(resp.content) > 100:
+                    if day_offset > 0:
+                        _debug(f"No RINEX for DOY {doy:03d} on IGS, using DOY {d:03d} (−{day_offset}d)")
+                    output_dir.mkdir(parents=True, exist_ok=True)
+                    return _save_and_decompress(resp.content, fname, output_dir)
+                else:
+                    _debug(f"IGS BKG: {resp.status_code} for {fname}")
+            except Exception as e:
+                _debug(f"IGS BKG error for {fname}: {e}")
 
     return None, f"IGS BKG: no RINEX found for DOY {doy:03d}–{GalileoTime.from_datetime(target_datetime - timedelta(days=3)).day_of_year:03d}"
 
@@ -873,30 +909,42 @@ def _run_pipeline_legacy(
     gal_iono: Optional[List[float]] = None
 
     if eph_type == "broadcast":
-        report_status("Downloading broadcast ephemerides from ESA GSSC …", 0.1)
-
+        # The BKG "world" combined BRDC of the day is global and refreshed
+        # hourly; the ESA hourly products are per STATION (whatever that site
+        # received — a Korean station covers few of the satellites over
+        # Europe), so they are only the fallback.
+        report_status("Downloading broadcast ephemerides from IGS BKG (world BRDC) …", 0.1)
         try:
-            eph_path, error_msg = download_broadcast_ephemerides_esa(
+            eph_path, error_msg = download_broadcast_ephemerides_igs(
                 target_dt, eph_dir, prn_list,
             )
         except Exception as e:
             error_msg = str(e)
             eph_path = None
 
-        # -- Fallback to IGS BKG if ESA failed ----------------------------
+        # -- Fallback to the ESA GSSC hourly files if BKG failed ----------
         if not eph_path or not eph_path.exists():
-            report_status(f"ESA failed ({error_msg}), trying IGS BKG …", 0.2)
+            report_status(f"IGS BKG failed ({error_msg}), trying ESA GSSC hourly …", 0.2)
             try:
-                eph_path, error_msg_igs = download_broadcast_ephemerides_igs(
+                eph_path, error_msg_esa = download_broadcast_ephemerides_esa(
                     target_dt, eph_dir, prn_list,
                 )
                 if eph_path and eph_path.exists():
-                    error_msg = None  # Clear the ESA error
+                    error_msg = None
                 else:
-                    error_msg = f"ESA: {error_msg}; IGS: {error_msg_igs}"
+                    error_msg = f"IGS: {error_msg}; ESA: {error_msg_esa}"
             except Exception as e:
-                error_msg = f"ESA: {error_msg}; IGS: {e}"
+                error_msg = f"IGS: {error_msg}; ESA: {e}"
                 eph_path = None
+
+        # -- Last resort: a RINEX already downloaded by a previous execution --
+        # (broadcast ephemerides stay valid for hours; a DNS/network hiccup in
+        # the live monitor must not leave the pass without ephemerides/PVT).
+        if not eph_path or not eph_path.exists():
+            cached = _find_cached_rinex(target_dt)
+            if cached is not None:
+                report_status(f"Downloads failed ({error_msg}); using cached {cached.name}", 0.3)
+                eph_path, error_msg = cached, None
 
         if eph_path and eph_path.exists():
             report_status(f"Downloaded: {eph_path.name}", 0.4)
@@ -933,7 +981,17 @@ def _run_pipeline_legacy(
             # by the SatelliteAuthenticator ionospheric correction).
             present_prns = {e["prn"] for e in ephemerides_data}
             missing_prns = [p for p in (prn_list or []) if p not in present_prns]
-            if missing_prns or not gal_iono:
+            # Without an explicit PRN filter ("auto"), any satellite the hourly
+            # file omits must still be filled from the daily file — the
+            # encrypted PRNs above all (they are the ones SAS authenticates and
+            # the PVT policy relies on), then every other missing PRN, so no
+            # PRN is special-cased here.
+            fill_all_missing = not prn_list
+            if fill_all_missing:
+                _enc = [int(x) for x in str(kwargs.get("svid_encrypted") or "")
+                        .replace("+", ",").split(",") if x.strip().isdigit()]
+                missing_prns = [p for p in _enc if p not in present_prns]
+            if missing_prns or not gal_iono or fill_all_missing:
                 report_status(
                     f"Augmenting from IGS daily BRDC "
                     f"(missing PRNs={missing_prns or 'none'}, "
@@ -948,15 +1006,19 @@ def _run_pipeline_legacy(
                             if gal_iono:
                                 report_result("gal_iono_coeffs", gal_iono)
                                 _debug(f"GAL NeQuick-G coeffs from IGS BRDC = {gal_iono}")
-                        if missing_prns:
+                        if missing_prns or fill_all_missing:
                             brdc_ephs = parse_rinex_nav_galileo(brdc_path)
+                            if fill_all_missing:
+                                missing_prns = sorted({e["prn"] for e in brdc_ephs}
+                                                      - present_prns)
                             added = [e for e in brdc_ephs if e["prn"] in missing_prns]
                             ephemerides_data.extend(added)
                             still = sorted(set(missing_prns)
                                            - {e["prn"] for e in added})
-                            _debug(f"Added {len(added)} ephemeris record(s) for "
-                                   f"{sorted(missing_prns)} from IGS BRDC"
-                                   + (f"; still missing {still}" if still else ""))
+                            if added:
+                                _debug(f"Added {len(added)} ephemeris record(s) for "
+                                       f"{sorted({e['prn'] for e in added})} from IGS BRDC"
+                                       + (f"; still missing {still}" if still else ""))
                     else:
                         _debug(f"IGS BRDC augmentation: download failed ({brdc_err})")
                 except Exception as e:
@@ -995,18 +1057,27 @@ def _run_pipeline_legacy(
     _C_MPS = 299_792_458.0
     _RR_DT = 0.5  # s, central-difference step for the velocity estimate
     _rx_ecef = None
+    _rx_lla = (float(config.get("reference_latitude", REFERENCE_LATITUDE)),
+               float(config.get("reference_longitude", REFERENCE_LONGITUDE)),
+               float(config.get("reference_altitude", REFERENCE_ALTITUDE_M)))
     try:
         from utils.skyplot import lla_to_ecef
-        _rx_ecef = lla_to_ecef(
-            float(config.get("reference_latitude", 41.5007)),
-            float(config.get("reference_longitude", 2.1136)),
-            float(config.get("reference_altitude", 146.0)),
-        )
+        _rx_ecef = lla_to_ecef(*_rx_lla)
     except Exception as e:  # noqa: BLE001
         _debug(f"Receiver ECEF unavailable (range rate disabled): {e}")
 
     satellite_positions: Dict[int, Dict[str, float]] = {}
     predicted_range_rate_mps: Dict[int, float] = {}
+    # Elevation at the receiver per PRN (deg): lets SignalCorrelation skip the
+    # encrypted satellites that are below the horizon instead of correlating
+    # every ECS candidate for nothing (E14/E18 are missing from the almanac,
+    # so this is the only visibility source for them).
+    predicted_elevation_deg: Dict[int, float] = {}
+    # Expected arrival of a satellite's code epoch relative to the GST second it
+    # was transmitted at: range/c minus the satellite clock offset (af0/af1/af2),
+    # in ms. Centres the E6-C ACAS search window per satellite (the orbit-class
+    # bound of the UncertaintyModule is 50 ms wide; this is exact to << 1 ms).
+    predicted_tau_ms: Dict[int, float] = {}
     if ephemerides_data:
         # Galileo time: seconds of week (same epoch as GPS for broadcast)
         gal_epoch = datetime(1999, 8, 22, tzinfo=timezone.utc)
@@ -1035,6 +1106,25 @@ def _run_pipeline_legacy(
                         rr = (vx * dx + vy * dy + vz * dz) / rng  # m/s, +receding
                         predicted_range_rate_mps[prn] = rr
                         rr_txt = f"  ṙ={rr:+.0f} m/s (fd_E1≈{-1575.42e6*rr/_C_MPS:+.0f} Hz)"
+                        try:
+                            from utils.skyplot import compute_elevation_azimuth
+                            _el, _az = compute_elevation_azimuth(
+                                _rx_lla[0], _rx_lla[1], _rx_lla[2],
+                                (pos["x"], pos["y"], pos["z"]))
+                            predicted_elevation_deg[prn] = float(_el)
+                            rr_txt += f"  el={_el:.1f}°"
+                        except Exception:  # noqa: BLE001 - elevation is optional
+                            pass
+                        try:
+                            _dt_clk = gal_sow - float(best.get("toc_sow", best.get("toe", gal_sow)))
+                            if _dt_clk > 302400: _dt_clk -= 604800
+                            elif _dt_clk < -302400: _dt_clk += 604800
+                            _sat_clk = (float(best.get("af0", 0.0)) + float(best.get("af1", 0.0)) * _dt_clk
+                                        + float(best.get("af2", 0.0)) * _dt_clk * _dt_clk)
+                            predicted_tau_ms[prn] = (rng / _C_MPS - _sat_clk) * 1e3
+                            rr_txt += f"  τ={predicted_tau_ms[prn]:.2f} ms"
+                        except Exception:  # noqa: BLE001 - tau is optional
+                            pass
                 _debug(
                     f"E{prn:02d} ECEF = ({pos['x']/1e3:.1f}, {pos['y']/1e3:.1f}, {pos['z']/1e3:.1f}) km  "
                     f"r={r/1e3:.1f} km{rr_txt}"
@@ -1089,6 +1179,8 @@ def _run_pipeline_legacy(
         "unique_satellites": len(unique_prns),
         "satellite_positions": satellite_positions,
         "predicted_range_rate_mps": predicted_range_rate_mps,
+        "predicted_elevation_deg": predicted_elevation_deg,
+        "predicted_tau_ms": predicted_tau_ms,
         "gal_iono": gal_iono,
         "ephemerides": ephemerides_data,
         "error": error_msg if eph_path is None else None,
@@ -1109,7 +1201,7 @@ def run_pipeline(
     """Schema-driven entry point.
     consumes: snapshot_path_e6, snapshot_path_e1
               (rf_input_*, svid_to_search come from globals)
-    produces: ephemerides_data, predicted_range_rate_mps
+    produces: ephemerides_data, predicted_range_rate_mps, predicted_elevation_deg
     """
     inputs = dict(inputs or {})
     g = dict(globals or {})
@@ -1134,11 +1226,16 @@ def run_pipeline(
         target_datetime_iso=target_iso,
         snapshot_path=rf_path,
         prn_list_str=g.get("svid_to_search") or "",
+        svid_encrypted=g.get("svid_encrypted") or "",
     )
     return {
         "outputs": {
             "ephemerides_data": raw,
             "predicted_range_rate_mps": (raw.get("predicted_range_rate_mps") or {})
+            if isinstance(raw, dict) else {},
+            "predicted_elevation_deg": (raw.get("predicted_elevation_deg") or {})
+            if isinstance(raw, dict) else {},
+            "predicted_tau_ms": (raw.get("predicted_tau_ms") or {})
             if isinstance(raw, dict) else {},
         },
         "summary": {

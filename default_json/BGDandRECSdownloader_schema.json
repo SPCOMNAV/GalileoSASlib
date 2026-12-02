@@ -97,13 +97,14 @@
           "type": "string",
           "component": "input",
           "width": 4,
-          "default": "sps1.uab.cat",
+          "default": "",
           "path": "ssh_host",
           "help": "SSH server hostname",
           "dependsOn": {
             "field": "ssh_enabled",
             "value": true
-          }
+          },
+          "description": "SSH jump host. Empty = site config (site_config.json / SASLIB_SSH_JUMP_HOST)."
         },
         {
           "id": "ssh_port",
@@ -158,13 +159,14 @@
           "type": "string",
           "component": "input",
           "width": 4,
-          "default": "217.111.132.9",
+          "default": "",
           "path": "ssh_remote_host",
           "help": "Target server IP (accessible from SSH host)",
           "dependsOn": {
             "field": "ssh_enabled",
             "value": true
-          }
+          },
+          "description": "Tunnel target host. Empty = SAS server from site config."
         },
         {
           "id": "ssh_remote_port",
@@ -216,9 +218,10 @@
           "type": "string",
           "component": "input",
           "width": 8,
-          "default": "https://217.111.132.9:50567",
+          "default": "",
           "path": "online_server_url",
-          "help": "SAS server base URL (use localhost:PORT when SSH tunnel enabled)"
+          "help": "SAS server base URL (use localhost:PORT when SSH tunnel enabled)",
+          "description": "SAS server URL. Empty = site config (SASLIB_SAS_SERVER_BASE_URL)."
         },
         {
           "id": "online_use_cert",
@@ -322,10 +325,11 @@
           "type": "string",
           "component": "input",
           "width": 6,
-          "default": "14",
+          "default": "",
           "placeholder": "14, 18",
           "path": "recs_svids",
-          "help": "Satellite IDs, comma or plus separated (e.g., '14, 18' or '14+18')"
+          "help": "Satellite IDs, comma or plus separated (e.g., '14, 18' or '14+18')",
+          "description": "Comma-separated PRNs to request RECS for. Empty = use svid_encrypted."
         },
         {
           "id": "recs_kdi",

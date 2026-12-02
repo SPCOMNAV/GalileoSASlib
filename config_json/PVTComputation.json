@@ -9,5 +9,12 @@
   "min_cn0_dbhz": 38.0,
   "reference_latitude": 41.5007,
   "reference_longitude": 2.1136,
-  "reference_altitude": 0.0
+  "reference_altitude": 146.0,
+  "pvt_satellite_policy": "all",
+  "apl_enabled": true,
+  "apl_pfa": 0.001,
+  "apl_e6_source": "auto",
+  "apl_min_elevation_deg": 10.0,
+  "pvt_fill_target": 0,
+  "pvt_prn_list": ""
 }

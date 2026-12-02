@@ -1,0 +1,11 @@
+{
+  "_comment": "Copy to site_config.json and edit for your deployment. Every key is optional; omitted keys fall back to the built-in defaults. Environment variables SASLIB_<KEY> override this file (e.g. SASLIB_DATASET_NAME).",
+  "dataset_name": "datasetION",
+  "reference_latitude": 41.5007,
+  "reference_longitude": 2.1136,
+  "reference_altitude_m": 146.0,
+  "bladerf_api_base_url": "https://<recording-station-host>:5173",
+  "sas_server_base_url": "https://217.111.132.9:50567",
+  "ssh_jump_host": "sps1.uab.cat",
+  "recs_capable_prns": []
+}

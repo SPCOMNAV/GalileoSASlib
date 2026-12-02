@@ -27,6 +27,7 @@ Every block must expose a v1 run_pipeline:
 from __future__ import annotations
 
 import threading
+import time
 import traceback
 import webbrowser
 from pathlib import Path
@@ -151,6 +152,10 @@ class Executor:
         self._configs: Dict[str, Dict[str, Any]] = {}
         self._bg_threads: List[threading.Thread] = []
         self._bg_errors: List[Exception] = []
+        # Wall-clock seconds per module, filled by run_module. Lets the caller
+        # (e.g. the live monitor) report where a run actually spent its time
+        # instead of guessing from the total duration.
+        self.module_timings: Dict[str, float] = {}
         # Observer hooks — wrappers (e.g. PipelineRunner for the Dash UI) can
         # subscribe to lifecycle events without subclassing.
         self.on_module_start:    Optional[Callable[[str], None]] = None
@@ -218,6 +223,7 @@ class Executor:
             except Exception:
                 traceback.print_exc()
 
+        _t_start = time.perf_counter()
         try:
             result = _call_run_pipeline(run_pipeline, config, inputs, globals_view, log)
             self._validate_outputs(name, produces, result)
@@ -231,12 +237,17 @@ class Executor:
 
             self._handle_artifacts(name, schema, result)
         except Exception as exc:
+            self.module_timings[name] = time.perf_counter() - _t_start
             if self.on_module_failed:
                 try:
                     self.on_module_failed(name, exc)
                 except Exception:
                     traceback.print_exc()
             raise
+
+        _elapsed = time.perf_counter() - _t_start
+        self.module_timings[name] = _elapsed
+        log(f"finished in {_elapsed:.1f} s")
 
         if self.on_module_complete:
             try:

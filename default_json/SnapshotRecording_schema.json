@@ -38,11 +38,13 @@
           "type": "string",
           "component": "input",
           "width": 6,
-          "default": "https://158.109.77.12:5173",
+          "default": "",
           "path": "api_base_url",
           "props": {
             "placeholder": "https://host:port"
-          }
+          },
+          "description": "BladeRF recording server URL (deployment-specific; required for live recording).",
+          "help": "Blade_UI backend URL. Leave empty to use the site value (site_config.json bladerf_api_base_url / SASLIB_BLADERF_API_BASE_URL)."
         },
         {
           "id": "api_username",
@@ -237,6 +239,54 @@
       "description": "Recording timing is configured in ConfigInit (record_now, scheduled_time). These are download/polling settings.",
       "fields": [
         {
+          "id": "compensate_server_clock",
+          "label": "Compensate station clock",
+          "type": "bool",
+          "component": "switch",
+          "width": 6,
+          "default": true,
+          "path": "compensate_server_clock",
+          "help": "Measure the recording station's clock (HTTP Date) and schedule in its terms. The station stamps recordings with its own clock; without this, a drifted station clock makes the recording impossible to find and the epoch wrong."
+        },
+        {
+          "id": "recording_match_tolerance_sec",
+          "label": "Match tolerance (s)",
+          "type": "float",
+          "component": "input",
+          "width": 6,
+          "default": 120.0,
+          "path": "recording_match_tolerance_sec",
+          "help": "Half-width of the two-sided window used to match a recording by timestamp.",
+          "props": {
+            "type": "number",
+            "min": 1
+          }
+        },
+        {
+          "id": "scheduled_time",
+          "label": "Recording epoch",
+          "type": "string",
+          "component": "input",
+          "width": 6,
+          "default": "",
+          "path": "scheduled_time",
+          "help": "Empty = record now (the API picks the instant). 'next:60' = next whole minute, 'next:1' = next whole second, at least schedule_lead_seconds away. An ISO timestamp is used verbatim. An explicit epoch is required for the recording to be matched back on download (tolerance is +/-120 s) and makes the GST epoch deterministic."
+        },
+        {
+          "id": "schedule_lead_seconds",
+          "label": "Schedule lead (s)",
+          "type": "float",
+          "component": "input",
+          "width": 6,
+          "default": 90.0,
+          "path": "schedule_lead_seconds",
+          "help": "Minimum notice given to the station when scheduled_time is 'next:N'.",
+          "props": {
+            "type": "number",
+            "min": 0
+          }
+        },
+        {
           "id": "wake_before_minutes",
           "label": "Wake Before (minutes)",
           "type": "float",
@@ -326,8 +376,9 @@
           "type": "string",
           "component": "input",
           "width": 12,
-          "default": "data/datasetION/Snapshots_IQ",
-          "path": "output_dir"
+          "default": "",
+          "path": "output_dir",
+          "description": "Snapshot output dir. Empty = execution results dir or data/<dataset>/Snapshots_IQ."
         }
       ]
     }

@@ -7,7 +7,9 @@
   ],
   "produces": [
     "ephemerides_data",
-    "predicted_range_rate_mps"
+    "predicted_range_rate_mps",
+    "predicted_elevation_deg",
+    "predicted_tau_ms"
   ],
   "artifacts": {},
   "execution": {},

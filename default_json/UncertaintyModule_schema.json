@@ -1,9 +1,13 @@
 {
   "block_name": "Uncertainty Module",
-  "description": "Configure uncertainty parameters for position calculation. NOTE: Enabled is controlled by calibration_active in ConfigInit.",
-  "consumes": [],
+  "description": "Uncertainty budget for snapshot acquisition and the ECS search window. Geometry mode bounds the propagation delay by orbit class (eccentric E14/E18: 57-106 ms; nominal MEO: 77-97 ms) trimmed by the elevation mask, and uses the measured NTP sync accuracy as the receiver-clock term. This budget is a SECURITY parameter: it bounds where the ECS may honestly appear (range authentication epsilon).",
+  "consumes": [
+    "time_reference_uncertainty_ms"
+  ],
   "produces": [
-    "total_uncertainty_ms"
+    "total_uncertainty_ms",
+    "recommended_recording_ms",
+    "tau_mid_ms"
   ],
   "artifacts": {},
   "execution": {},
@@ -13,6 +17,61 @@
       "title": "Uncertainty Configuration",
       "description": "Configure uncertainty parameters in milliseconds. Module is enabled when calibration_active=true in ConfigInit.",
       "fields": [
+        {
+          "id": "enabled",
+          "label": "Enabled",
+          "type": "bool",
+          "component": "switch",
+          "width": 4,
+          "default": false,
+          "path": "enabled",
+          "help": "When OFF the budget is 0 and Signal Correlation falls back to a full-window ECS search."
+        },
+        {
+          "id": "uncertainty_mode",
+          "label": "Mode",
+          "type": "string",
+          "component": "select",
+          "width": 8,
+          "default": "geometry",
+          "path": "uncertainty_mode",
+          "options": [
+            {
+              "label": "Geometry (orbit + mask + measured NTP)",
+              "value": "geometry"
+            },
+            {
+              "label": "Manual (legacy three components)",
+              "value": "manual"
+            }
+          ],
+          "help": "Geometry: propagation bounded by orbit class (eccentric for E14/E18) + elevation mask; receiver clock from the measured NTP round-trip. Manual: the three hand-entered values below."
+        },
+        {
+          "id": "api_recording_pad_ms",
+          "label": "API recording pad (ms)",
+          "type": "float",
+          "component": "input",
+          "width": 6,
+          "default": 10.0,
+          "path": "api_recording_pad_ms",
+          "props": {
+            "type": "number",
+            "min": 0,
+            "step": 1
+          },
+          "help": "Extra margin added when the snapshot is commanded through the remote station API (satellite clock up to ±4 ms + station latencies). Only applied in live-recording mode."
+        },
+        {
+          "id": "bgd_applied",
+          "label": "BGDs applied (sat clock ≈ 0)",
+          "type": "bool",
+          "component": "switch",
+          "width": 6,
+          "default": false,
+          "path": "bgd_applied",
+          "help": "When the broadcast group delays are applied downstream the satellite-clock term of the budget can be zeroed (NAVICON26 convention)."
+        },
         {
           "id": "satellite_clock_uncertainty_ms",
           "label": "Satellite Clock Uncertainty (ms)",

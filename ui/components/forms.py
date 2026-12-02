@@ -321,9 +321,12 @@ def build_form_component(field, value, block_id: str = None, form_values: dict =
         except Exception:
             value = field.get("default")
     
-    if value is None:
+    if value is None and not field.get("optional"):
+        # Optional fields absent from the config stay BLANK: injecting the
+        # schema default here would be persisted by Save and turn "unset"
+        # into an explicit value (e.g. sigma_iono_e1_m auto-selection).
         value = field.get("default")
-    
+
     display_value = "" if value is None else value
     
     # Check dependsOn

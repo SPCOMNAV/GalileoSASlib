@@ -12,7 +12,10 @@
     "snapshot_gst_sec",
     "gst_recs_start_s",
     "total_uncertainty_ms",
-    "predicted_range_rate_mps"
+    "predicted_range_rate_mps",
+    "tau_mid_ms",
+    "predicted_elevation_deg",
+    "predicted_tau_ms"
   ],
   "produces": [
     "correlation_results"
@@ -293,6 +296,16 @@
             "type": "number",
             "min": 1
           }
+        },
+        {
+          "id": "generate_plots",
+          "label": "Generate correlation report",
+          "type": "bool",
+          "component": "switch",
+          "width": 6,
+          "default": true,
+          "path": "generate_plots",
+          "help": "HTML + kaleido image export of every CAF. Turn off for unattended/live runs: the export drives a headless Chrome and is the slowest stage of the module."
         }
       ]
     }

@@ -2,7 +2,9 @@
   "block_name": "Time Reference Synchronizer",
   "description": "Synchronizes with NTP servers and calculates the time offset between NTP time and local system time",
   "consumes": [],
-  "produces": [],
+  "produces": [
+    "time_reference_uncertainty_ms"
+  ],
   "artifacts": {},
   "execution": {},
   "has_result_callbacks": true,

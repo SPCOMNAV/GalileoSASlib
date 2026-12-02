@@ -42,6 +42,7 @@ from utils.utils import (
 )
 from utils.time_galileo import GalileoTime
 from utils.skyplot import generate_skyplot, generate_skyplot_tle
+from utils.site import REFERENCE_LATITUDE, REFERENCE_LONGITUDE, http_timeout
 
 ################################################ CONSTANTS ################################################
 
@@ -169,7 +170,7 @@ def fetch_available_almanacs_gsc_europa() -> List[str]:
     }
     try:
         url = "https://www.gsc-europa.eu/gsc-products/almanac"
-        response = requests.get(url, timeout=30, headers=headers)
+        response = requests.get(url, timeout=http_timeout(read=30), headers=headers)
         if response.status_code != 200:
             return []
         
@@ -232,7 +233,7 @@ def download_almanac_gsc_europa(target_datetime: datetime, output_dir: Path,
     
     _debug(f"Trying URL: {url}")
     try:
-        response = requests.get(url, timeout=30, headers=GSC_EUROPA_HEADERS)
+        response = requests.get(url, timeout=http_timeout(read=30), headers=GSC_EUROPA_HEADERS)
         if response.status_code == 200 and len(response.content) > 100 and b'signalData' in response.content:
             output_path = output_dir / filename
             with open(output_path, 'wb') as f:
@@ -250,7 +251,7 @@ def download_almanac_gsc_europa(target_datetime: datetime, output_dir: Path,
         
         _debug(f"Trying URL: {url}")
         try:
-            response = requests.get(url, timeout=30, headers=GSC_EUROPA_HEADERS)
+            response = requests.get(url, timeout=http_timeout(read=30), headers=GSC_EUROPA_HEADERS)
             if response.status_code == 200 and len(response.content) > 100 and b'signalData' in response.content:
                 filename = f"galileo_almanac_{date_str.replace('-', '')}.xml"
                 output_path = output_dir / filename
@@ -270,7 +271,7 @@ def download_almanac_gsc_europa(target_datetime: datetime, output_dir: Path,
         url = f"{base_url}/{most_recent}.xml"
         _debug(f"Trying most recent available: {url}")
         try:
-            response = requests.get(url, timeout=30, headers=GSC_EUROPA_HEADERS)
+            response = requests.get(url, timeout=http_timeout(read=30), headers=GSC_EUROPA_HEADERS)
             if response.status_code == 200 and len(response.content) > 100:
                 filename = f"galileo_almanac_{most_recent.replace('-', '')}.xml"
                 output_path = output_dir / filename
@@ -323,7 +324,7 @@ def download_almanac_esa_gssc(target_datetime: datetime, output_dir: Path,
         for url in possible_urls:
             _debug(f"Trying URL: {url}")
             try:
-                response = requests.get(url, timeout=30)
+                response = requests.get(url, timeout=http_timeout(read=30))
                 if response.status_code == 200 and len(response.content) > 100:
                     output_path = output_dir / filename
                     output_dir.mkdir(parents=True, exist_ok=True)
@@ -597,8 +598,8 @@ def _run_pipeline_legacy(
     *,
     scheduled_time: str = "",
     do_skyplot: bool = True,
-    user_lat: float = 41.5007,
-    user_lon: float = 2.1136,
+    user_lat: float = REFERENCE_LATITUDE,
+    user_lon: float = REFERENCE_LONGITUDE,
     **kwargs
 ) -> Dict[str, Any]:
     """
@@ -839,8 +840,8 @@ def run_pipeline(
     rf_path = g.get("rf_input_path_e6") or g.get("rf_input_path_e1") or ""
     snap_lat, snap_lon = _extract_latlon(rf_path)
     own = config or load_config()
-    user_lat = float(snap_lat) if snap_lat is not None else float(own.get("user_lat", 41.5007))
-    user_lon = float(snap_lon) if snap_lon is not None else float(own.get("user_lon", 2.1136))
+    user_lat = float(snap_lat) if snap_lat is not None else float(own.get("user_lat", REFERENCE_LATITUDE))
+    user_lon = float(snap_lon) if snap_lon is not None else float(own.get("user_lon", REFERENCE_LONGITUDE))
 
     raw = _run_pipeline_legacy(
         scheduled_time=scheduled_iso,

@@ -4,12 +4,18 @@
   "consumes": [
     "ephemerides_data",
     "correlation_results",
-    "almanac_visible_satellites"
+    "almanac_visible_satellites",
+    "authentication_results"
   ],
   "produces": [
     "pvt_results"
   ],
-  "artifacts": {},
+  "artifacts": {
+    "plot": {
+      "type": "html",
+      "auto_open": true
+    }
+  },
   "execution": {},
   "has_result_callbacks": true,
   "sections": [
@@ -51,13 +57,112 @@
             "max": 12
           },
           "help": "CT navigation needs ≥5 sats (5-state) or ≥4 with altitude constraint."
+        },
+        {
+          "id": "tropo_model",
+          "label": "Troposphere model",
+          "type": "string",
+          "component": "select",
+          "width": 6,
+          "default": "saastamoinen_niell",
+          "path": "tropo_model",
+          "options": [
+            {
+              "label": "Saastamoinen + Niell (standard)",
+              "value": "saastamoinen_niell"
+            },
+            {
+              "label": "Goad & Goodman (legacy)",
+              "value": "goad_goodman"
+            }
+          ],
+          "help": "Slant tropospheric correction: Saastamoinen zenith delays mapped with the Niell Mapping Function (GNSS standard, used by the SAS timing paper), or the legacy Goad&Goodman port."
+        },
+        {
+          "id": "weather_assisted",
+          "label": "Weather-assisted tropo",
+          "type": "bool",
+          "component": "switch",
+          "width": 6,
+          "default": true,
+          "path": "weather_assisted",
+          "help": "Fetch real surface pressure/temperature/humidity (open-meteo, keyless) at the reference position for the Saastamoinen zenith delays; falls back to the standard atmosphere without Internet.",
+          "dependsOn": {
+            "field": "tropo_model",
+            "value": "saastamoinen_niell"
+          }
         }
       ]
     },
     {
       "title": "Measurement Filtering",
-      "description": "Configure which E1B measurements to include in PVT computation",
+      "description": "Which E1B measurements enter the PVT: quality gates, elevation mask and the SAS-based selection policy",
       "fields": [
+        {
+          "id": "pvt_satellite_policy",
+          "label": "Satellite selection policy",
+          "type": "string",
+          "component": "select",
+          "width": 6,
+          "default": "all",
+          "path": "pvt_satellite_policy",
+          "options": [
+            {
+              "label": "All gated measurements (legacy)",
+              "value": "all"
+            },
+            {
+              "label": "Authenticated first, fill with public by elevation",
+              "value": "authenticated_first"
+            },
+            {
+              "label": "Authenticated only (strict)",
+              "value": "authenticated_only"
+            },
+            {
+              "label": "Manual PRN list",
+              "value": "manual"
+            }
+          ],
+          "help": "authenticated_first: SAS-authenticated PRNs carry the solution; public PRNs (never one that failed the SAS test) are added by elevation, then C/N0, only until 'Minimum satellites' is reached. authenticated_only fails when fewer than the minimum are authenticated. The elevation mask applies to every policy."
+        },
+        {
+          "id": "pvt_fill_target",
+          "label": "Fill target (authenticated_first)",
+          "type": "integer",
+          "component": "input",
+          "width": 6,
+          "default": 0,
+          "path": "pvt_fill_target",
+          "props": {
+            "type": "number",
+            "min": 0,
+            "max": 36,
+            "step": 1
+          },
+          "help": "authenticated_first only: public satellites are added (by elevation) until this many satellites are used. 0 = add every usable public satellite (best geometry).",
+          "dependsOn": {
+            "field": "pvt_satellite_policy",
+            "value": "authenticated_first"
+          }
+        },
+        {
+          "id": "pvt_prn_list",
+          "label": "Manual PRN list",
+          "type": "string",
+          "component": "input",
+          "width": 6,
+          "default": "",
+          "path": "pvt_prn_list",
+          "props": {
+            "placeholder": "e.g. 2, 8, 25, 30, 7"
+          },
+          "help": "Only with policy 'manual': the satellites to use (comma separated). The monitor's 'Recompute PVT' fills this.",
+          "dependsOn": {
+            "field": "pvt_satellite_policy",
+            "value": "manual"
+          }
+        },
         {
           "id": "use_authenticated_only",
           "label": "Use Only Authenticated Satellites",
@@ -66,7 +171,7 @@
           "width": 6,
           "default": false,
           "path": "use_authenticated_only",
-          "help": "Only include satellites that passed Galileo SAS authentication"
+          "help": "Legacy flag: equivalent to policy 'authenticated_only' when the policy is 'all'."
         },
         {
           "id": "min_elevation_deg",
@@ -82,7 +187,7 @@
             "max": 90,
             "step": 1
           },
-          "help": "Exclude satellites below this elevation angle"
+          "help": "Exclude satellites below this elevation angle (applied after a first all-satellites solution provides the elevations)."
         }
       ]
     },
@@ -176,13 +281,85 @@
           "type": "float",
           "component": "input",
           "width": 4,
-          "default": 0.0,
+          "default": 146.0,
           "path": "reference_altitude",
           "props": {
             "type": "number",
             "step": 1
           },
           "help": "Initial altitude estimate above WGS84 ellipsoid"
+        }
+      ]
+    },
+    {
+      "title": "Authentication Protection Level (APL)",
+      "description": "Probabilistic bound on the authenticated-position error (Ramírez 2026, see utils/apl.py): WLS covariance of the E1 solution, plus the SAS term from a second PVT on the E6 code phases (PL_SAS + bias d_SAS). Drawn as a green/red circle on the position map.",
+      "fields": [
+        {
+          "id": "apl_enabled",
+          "label": "Compute APL",
+          "type": "bool",
+          "component": "switch",
+          "width": 6,
+          "default": true,
+          "path": "apl_enabled",
+          "help": "After the E1 PVT, compute APL_H/APL_V from the WLS covariance (sigma budget of the SatelliteAuthenticator) and, when >=4 E6 measurements exist, the SAS protection level, the E1-E6 position bias and the position-level verdict."
+        },
+        {
+          "id": "apl_pfa",
+          "label": "P_fa (K = Phi^-1(1-P_fa))",
+          "type": "float",
+          "component": "input",
+          "width": 6,
+          "default": 0.001,
+          "path": "apl_pfa",
+          "props": {
+            "type": "number",
+            "min": 1e-09,
+            "max": 0.5,
+            "step": 0.0005
+          },
+          "help": "False-alarm probability that sets the resilience factor K (eq. 3.8). 0.001 -> K=3.09 (same confidence as kappa=3 of the measurement test); 0.05 -> K=1.64."
+        },
+        {
+          "id": "apl_e6_source",
+          "label": "E6 measurements for x_E6",
+          "type": "string",
+          "component": "select",
+          "width": 6,
+          "default": "auto",
+          "path": "apl_e6_source",
+          "options": [
+            {
+              "label": "Auto (E6-C/ECS where available, else E6-B)",
+              "value": "auto"
+            },
+            {
+              "label": "E6-C encrypted only (strict SAS)",
+              "value": "E6C"
+            },
+            {
+              "label": "E6-B public only",
+              "value": "E6B"
+            }
+          ],
+          "help": "Which E6 code phases build the second solution. Only ECS-correlated E6-C is cryptographically authenticated; E6-B gives the inter-band consistency test without crypto (flagged on the map)."
+        },
+        {
+          "id": "apl_min_elevation_deg",
+          "label": "APL elevation mask (deg)",
+          "type": "float",
+          "component": "input",
+          "width": 6,
+          "default": 10.0,
+          "path": "apl_min_elevation_deg",
+          "props": {
+            "type": "number",
+            "min": 0,
+            "max": 90,
+            "step": 1
+          },
+          "help": "Satellites below this elevation are dropped from the E6 subset and the multipath weight w(e)=1/max(sin e, sin e_min) saturates here (Ramírez 2026, section 6.1)."
         }
       ]
     }
@@ -254,6 +431,16 @@
       "type": "float"
     },
     {
+      "id": "per_satellite",
+      "label": "Per-satellite Pseudoranges",
+      "type": "string"
+    },
+    {
+      "id": "map_file",
+      "label": "Position Map (HTML)",
+      "type": "string"
+    },
+    {
       "id": "google_maps_url",
       "label": "Google Maps Link",
       "type": "string"
@@ -276,6 +463,86 @@
     {
       "id": "json_output",
       "label": "JSON Output Path",
+      "type": "string"
+    },
+    {
+      "id": "tropo_model",
+      "label": "Tropo Model",
+      "type": "string"
+    },
+    {
+      "id": "tropo_met_source",
+      "label": "Tropo Met Source",
+      "type": "string"
+    },
+    {
+      "id": "apl_status",
+      "label": "APL / SAS verdict",
+      "type": "string"
+    },
+    {
+      "id": "position_authenticated",
+      "label": "Position authenticated",
+      "type": "boolean"
+    },
+    {
+      "id": "apl_h_m",
+      "label": "APL horizontal (m)",
+      "type": "float"
+    },
+    {
+      "id": "apl_v_m",
+      "label": "APL vertical (m)",
+      "type": "float"
+    },
+    {
+      "id": "apl_h_wls_m",
+      "label": "APL_H WLS E1 (m)",
+      "type": "float"
+    },
+    {
+      "id": "apl_v_wls_m",
+      "label": "APL_V WLS E1 (m)",
+      "type": "float"
+    },
+    {
+      "id": "pl_sas_h_m",
+      "label": "PL_SAS horizontal (m)",
+      "type": "float"
+    },
+    {
+      "id": "d_sas_h_m",
+      "label": "SAS bias d_H (m)",
+      "type": "float"
+    },
+    {
+      "id": "margin_h_m",
+      "label": "Margin m_H (m)",
+      "type": "float"
+    },
+    {
+      "id": "apl_e6_prns",
+      "label": "E6 subset",
+      "type": "string"
+    },
+    {
+      "id": "satellite_policy",
+      "label": "Satellite policy",
+      "type": "string"
+    },
+    {
+      "id": "pvt_authenticated",
+      "label": "PVT fully authenticated",
+      "type": "boolean"
+    },
+    {
+      "id": "authenticated_used",
+      "label": "Authenticated satellites used",
+      "type": "integer"
+    },
+    {
+      "id": "pvt_excluded",
+      "label": "Excluded satellites (policy)",
       "type": "string"
     }
   ]
