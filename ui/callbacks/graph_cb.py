@@ -95,7 +95,7 @@ def register_callbacks(app: Dash) -> None:
             if not any_running:
                 return no_update
         
-        current_block = pipeline_state.get_current_block()
+        current_block = pipeline_state.get_current_module()
         
         # Get the set of completed block IDs (thread-safe access)
         with pipeline_state.lock:

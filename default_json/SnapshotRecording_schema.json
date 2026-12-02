@@ -167,11 +167,26 @@
           "default": "Default",
           "path": "gain_mode",
           "options": [
-            {"label": "Default", "value": "Default"},
-            {"label": "Manual", "value": "Manual"},
-            {"label": "Fast Attack AGC", "value": "FastAttack_AGC"},
-            {"label": "Slow Attack AGC", "value": "SlowAttack_AGC"},
-            {"label": "Hybrid AGC", "value": "Hybrid_AGC"}
+            {
+              "label": "Default",
+              "value": "Default"
+            },
+            {
+              "label": "Manual",
+              "value": "Manual"
+            },
+            {
+              "label": "Fast Attack AGC",
+              "value": "FastAttack_AGC"
+            },
+            {
+              "label": "Slow Attack AGC",
+              "value": "SlowAttack_AGC"
+            },
+            {
+              "label": "Hybrid AGC",
+              "value": "Hybrid_AGC"
+            }
           ],
           "help": "Gain control mode for BladeRF devices"
         },
@@ -339,14 +354,32 @@
   ],
   "result_display": {
     "inputs": [
-      {"key": "snapshot_path", "label": "Snapshot Path"},
-      {"key": "manual_mode", "label": "Manual Mode"},
-      {"key": "scheduled_time", "label": "Scheduled Time"}
+      {
+        "key": "snapshot_path",
+        "label": "Snapshot Path"
+      },
+      {
+        "key": "manual_mode",
+        "label": "Manual Mode"
+      },
+      {
+        "key": "scheduled_time",
+        "label": "Scheduled Time"
+      }
     ],
     "outputs": [
-      {"key": "status", "label": "Status"},
-      {"key": "downloaded_files", "label": "Downloaded Files"},
-      {"key": "metadata.band_token", "label": "Band"}
+      {
+        "key": "status",
+        "label": "Status"
+      },
+      {
+        "key": "downloaded_files",
+        "label": "Downloaded Files"
+      },
+      {
+        "key": "metadata.band_token",
+        "label": "Band"
+      }
     ]
   }
 }

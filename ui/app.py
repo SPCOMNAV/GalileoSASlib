@@ -47,6 +47,8 @@ app = dash.Dash(
     __name__,
     external_stylesheets=[dbc.themes.FLATLY],
     suppress_callback_exceptions=True,
+    title="SASlib",          # browser tab title (was the default "Dash")
+    update_title=None,       # stop the "Updating..." flicker on every dcc.Interval tick
 )
 server = app.server
 
@@ -57,7 +59,7 @@ app.index_string = '''
     <head>
         {%metas%}
         <title>{%title%}</title>
-        {%favicon%}
+        <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect x='3' y='13' width='8' height='6' rx='1' fill='%233498db'/><rect x='21' y='13' width='8' height='6' rx='1' fill='%233498db'/><line x1='11' y1='16' x2='13' y2='16' stroke='%232c3e50' stroke-width='2'/><line x1='19' y1='16' x2='21' y2='16' stroke='%232c3e50' stroke-width='2'/><rect x='13' y='11' width='6' height='10' rx='1' fill='%232c3e50'/><circle cx='16' cy='7' r='2.5' fill='none' stroke='%23e74c3c' stroke-width='1.5'/><line x1='16' y1='9.5' x2='16' y2='11' stroke='%232c3e50' stroke-width='1.5'/></svg>">
         {%css%}
         <style>
             /* Hide ReactFlow minimap */

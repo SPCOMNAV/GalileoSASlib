@@ -557,8 +557,8 @@ def _get_config_status_fields_for_block(block_id: str) -> List:
         fields.append(_build_config_status_field(
             "Key source (from ConfigInit.tesla_file_enabled)",
             "tesla_file_enabled",
-            true_text="📁 LOCAL FILE",
-            false_text="🌐 ONLINE (download)",
+            true_text="LOCAL FILE",
+            false_text="ONLINE (download)",
             true_color="#1565c0",
             true_bg="#e3f2fd",
             false_color="#2e7d32",
@@ -582,8 +582,8 @@ def _get_config_status_fields_for_block(block_id: str) -> List:
         fields.append(_build_config_status_field(
             "Input mode (from ConfigInit.rf_input_from_file)",
             "rf_input_from_file",
-            true_text="📁 MANUAL (from file)",
-            false_text="📡 SDR (live capture)",
+            true_text="MANUAL (from file)",
+            false_text="SDR (live capture)",
             true_color="#1565c0",
             true_bg="#e3f2fd",
             false_color="#e65100",

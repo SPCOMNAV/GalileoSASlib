@@ -171,31 +171,31 @@ def create_ntp_selector_modal() -> dbc.Modal:
             "name": "Google Public NTP",
             "address": "time.google.com",
             "description": "Google's public NTP service, highly reliable with leap-smear support",
-            "icon": "🌐",
+            "icon": "fas fa-globe",
         },
         {
             "name": "Cloudflare NTP",
             "address": "time.cloudflare.com",
             "description": "Cloudflare's anycast NTP service with low latency worldwide",
-            "icon": "☁️",
+            "icon": "fas fa-cloud",
         },
         {
             "name": "Microsoft NTP",
             "address": "time.windows.com",
             "description": "Microsoft's public time server, default for Windows systems",
-            "icon": "🪟",
+            "icon": "fas fa-desktop",
         },
         {
             "name": "Apple NTP",
             "address": "time.apple.com",
             "description": "Apple's public time server, default for macOS/iOS devices",
-            "icon": "🍎",
+            "icon": "fas fa-laptop",
         },
         {
             "name": "NIST Internet Time",
             "address": "time.nist.gov",
             "description": "US National Institute of Standards and Technology time server",
-            "icon": "🇺🇸",
+            "icon": "fas fa-flag-usa",
         },
     ]
     
@@ -207,7 +207,7 @@ def create_ntp_selector_modal() -> dbc.Modal:
                     dbc.CardBody([
                         dbc.Row([
                             dbc.Col([
-                                html.Span(server["icon"], style={"fontSize": "2rem"}),
+                                html.I(className=server["icon"], style={"fontSize": "2rem"}),
                             ], width=2, className="d-flex align-items-center justify-content-center"),
                             dbc.Col([
                                 html.H5(server["name"], className="mb-1"),

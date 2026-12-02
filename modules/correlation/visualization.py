@@ -378,6 +378,210 @@ def generate_e1_e6_peak_comparison_centered(
     return saved_path
 
 
+def generate_full_correlation_matplotlib(
+    profile: dict,
+    prn: int,
+    band: str,
+    fs_hz: float,
+    output_path: str,
+    figsize: Tuple[float, float] = (12.0, 4.6),
+) -> Optional[str]:
+    """
+    Clean, publication-quality plot of the FULL correlation profile of one signal
+    over the whole search window (no truncation), in the style of the datasetION
+    figures: linear correlation magnitude vs lag, with the detected peak and an
+    estimated noise level. Saves a high-DPI PNG and a vector PDF.
+
+    Args:
+        profile: entry of correlation_profiles, must contain "power" (linear) and
+                 optionally "peak_idx".
+        prn:     PRN number.
+        band:    band label (e.g. "E6-C (ECS)", "E1-B").
+        fs_hz:   sample rate (only for the seconds annotation; may be None).
+        output_path: PNG path; the PDF is written next to it.
+
+    Returns the PNG path, or None on failure.
+    """
+    _check_numpy()
+    try:
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+    except ImportError:
+        _debug("matplotlib not available for full correlation plot")
+        return None
+
+    power = np.asarray(profile.get("power", []), dtype=np.float64)
+    n = power.size
+    if n == 0:
+        return None
+    peak_idx = int(profile.get("peak_idx", int(np.argmax(power))))
+    peak_val = float(power[peak_idx])
+    x = np.arange(n)
+
+    # Robust noise level: median of the profile excluding a guard band around the peak.
+    guard = max(50, n // 500)
+    lo, hi = max(0, peak_idx - guard), min(n, peak_idx + guard)
+    mask = np.ones(n, dtype=bool)
+    mask[lo:hi] = False
+    noise = float(np.median(power[mask])) if mask.any() else float(np.median(power))
+
+    fig, ax = plt.subplots(figsize=figsize, dpi=200, facecolor="white")
+    ax.plot(x, power, color="#1F77B4", lw=0.5, label="Correlation Magnitude")
+    ax.plot([peak_idx], [peak_val], "o", color="#D62728", ms=8,
+            label=f"Peak at sample {peak_idx}")
+    ax.axhline(noise, color="0.45", ls="--", lw=1.1, label="Estimated Noise Level")
+
+    ax.set_xlim(0, n - 1)
+    ax.set_ylim(0, peak_val * 1.08)
+    ax.set_xlabel("Lag Index (samples)")
+    ax.set_ylabel("Correlation Magnitude")
+    ax.set_title(f"PRN {prn} — {band} full correlation")
+    ax.grid(True, which="both", ls=":", color="0.8", alpha=0.7)
+    ax.legend(loc="upper right", framealpha=0.95)
+    fig.tight_layout()
+
+    try:
+        fig.savefig(output_path, dpi=200, bbox_inches="tight", facecolor="white")
+        pdf_path = str(Path(output_path).with_suffix(".pdf"))
+        fig.savefig(pdf_path, bbox_inches="tight", facecolor="white")
+        _debug(f"Full correlation figure saved: {output_path}")
+    except Exception as exc:
+        _debug(f"Full correlation save failed: {exc}")
+        output_path = None
+    finally:
+        plt.close(fig)
+    return output_path
+
+
+def generate_correlation_overview_matplotlib(
+    correlation_profiles: dict,
+    prn: int,
+    fs_hz: float,
+    output_path: str,
+    window_samples: int = 50,
+    figsize: Tuple[float, float] = (11.0, 8.0),
+) -> Optional[str]:
+    """
+    datasetION-style 3-panel SignalCorrelation overview for one PRN, saved as a
+    high-DPI PNG and a vector PDF:
+        (1) E1-B full correlation profile (Power [dB] vs delay, whole window),
+        (2) E6-C full correlation profile (Power [dB] vs delay, whole window),
+        (3) E1-B vs E6-B peak comparison (zoom, normalised) with the range error.
+    Each full profile shows its complete search window (no truncation) and is
+    downsampled with a block-MAX so the correlation peak is preserved.
+    """
+    _check_numpy()
+    try:
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+        from matplotlib.gridspec import GridSpec
+    except ImportError:
+        _debug("matplotlib not available for correlation overview")
+        return None
+
+    e1b_key, e6c_key, e6b_key = f"E1B_PRN{prn}", f"E6C_PRN{prn}", f"E6B_PRN{prn}"
+    if e1b_key not in correlation_profiles or e6c_key not in correlation_profiles:
+        _debug(f"Overview needs E1B and E6C profiles for PRN {prn}")
+        return None
+
+    def _db(power, max_points=60000):
+        power = np.asarray(power, dtype=np.float64)
+        n = power.size
+        peak_idx = int(np.argmax(power))
+        nf = float(np.median(power)) or 1.0
+        pdb = 10.0 * np.log10(power / nf + 1e-10)
+        if n > max_points:
+            step = n // max_points
+            nb = n // step
+            blk = pdb[:nb * step].reshape(nb, step)
+            y = blk.max(axis=1)
+            xi = np.arange(nb) * step + blk.argmax(axis=1)
+        else:
+            xi, y = np.arange(n), pdb
+        return xi, y, peak_idx, float(pdb[peak_idx]), n
+
+    plt.style.use("default")
+    fig = plt.figure(figsize=figsize, dpi=200, facecolor="white")
+    gs = GridSpec(3, 1, height_ratios=[1.0, 1.0, 1.15], hspace=0.5)
+
+    # --- Panel 1: E1-B full correlation -------------------------------------
+    ax1 = fig.add_subplot(gs[0])
+    xi, y, pk, pkdb, n1 = _db(correlation_profiles[e1b_key]["power"])
+    ax1.plot(xi, y, color="#1F77B4", lw=0.6)
+    ax1.plot([pk], [pkdb], "*", color="#2CA02C", ms=12, label=f"Peak @ {pk}")
+    ax1.set_title(f"PRN {prn} — E1-B (Primary code, BOC(1,1))", fontsize=11)
+    ax1.set_ylabel("Power [dB]")
+    ax1.set_xlim(0, n1 - 1)
+    ax1.grid(True, ls=":", color="0.8", alpha=0.7)
+    ax1.legend(loc="upper right", fontsize=9, framealpha=0.95)
+
+    # --- Panel 2: E6-C full correlation -------------------------------------
+    ax2 = fig.add_subplot(gs[1])
+    xi, y, pk, pkdb, n2 = _db(correlation_profiles[e6c_key]["power"])
+    ax2.plot(xi, y, color="#D62728", lw=0.6)
+    ax2.plot([pk], [pkdb], "*", color="#2CA02C", ms=12, label=f"Peak @ {pk}")
+    ax2.set_title(f"PRN {prn} — E6-C (ECS from RECS)", fontsize=11)
+    ax2.set_ylabel("Power [dB]")
+    ax2.set_xlabel("Delay [samples]")
+    ax2.set_xlim(0, n2 - 1)
+    ax2.grid(True, ls=":", color="0.8", alpha=0.7)
+    ax2.legend(loc="upper right", fontsize=9, framealpha=0.95)
+
+    # --- Panel 3: E1-B vs E6-B peak comparison (zoom) -----------------------
+    ax3 = fig.add_subplot(gs[2])
+    if e6b_key in correlation_profiles:
+        e1p = np.asarray(correlation_profiles[e1b_key]["power"], dtype=np.float64)
+        e6p = np.asarray(correlation_profiles[e6b_key]["power"], dtype=np.float64)
+        e1pk = int(correlation_profiles[e1b_key].get("peak_idx", int(np.argmax(e1p))))
+        per = max(1, int(fs_hz * 0.001)); hp = per // 2
+        s0, s1 = max(0, e1pk - hp), min(e6p.size, e1pk + hp)
+        e6pk = (s0 + int(np.argmax(e6p[s0:s1]))) if s1 > s0 else int(np.argmax(e6p))
+        a, b = max(0, e1pk - window_samples), min(e1p.size, e1pk + window_samples)
+        x = np.arange(a, b) - e1pk
+        e1n = e1p[a:b] / (e1p[a:b].max() or 1.0)
+        ax3.plot(x, e1n, "-", color="#3498DB", lw=1.4, label="E1-B (ref)")
+        if b <= e6p.size:
+            e6n = e6p[a:b] / (e6p[a:b].max() or 1.0)
+            ax3.plot(x, e6n, "--", color="#E74C3C", lw=1.4, label="E6-B")
+        ax3.axvline(0, color="#3498DB", ls=":", alpha=0.4)
+        # Sub-sample peak offset (interpolated), so the in-situ E1-B/E6-B range
+        # error is not quantised to whole samples.
+        try:
+            e1i, _ = interpolate_caf_peak_1d(
+                e1p, mode="quadratic-polynomial-3-points", peak_idx=e1pk)
+            e6i, _ = interpolate_caf_peak_1d(
+                e6p, mode="quadratic-polynomial-3-points", peak_idx=e6pk)
+        except Exception:
+            e1i, e6i = float(e1pk), float(e6pk)
+        offset = float(e6i) - float(e1i)
+        off_m = offset / fs_hz * SPEED_OF_LIGHT
+        ax3.annotate(
+            f"Range Error: {offset:+.3f} samples | {off_m:+.2f} m | {offset / fs_hz * 1e6:+.4f} µs",
+            xy=(0.02, 0.96), xycoords="axes fraction", fontsize=9, va="top",
+            bbox=dict(boxstyle="round,pad=0.3", fc="white", ec="0.8", alpha=0.95))
+        ax3.set_xlim(-window_samples, window_samples)
+        ax3.set_ylim(0, 1.08)
+        ax3.set_title(f"PRN {prn} — E1-B vs E6-B peak comparison", fontsize=11)
+        ax3.set_xlabel("Samples from E1B peak (reference)")
+        ax3.set_ylabel("Norm. corr.")
+        ax3.grid(True, ls="--", color="0.8", alpha=0.6)
+        ax3.legend(loc="upper right", fontsize=9, framealpha=0.95)
+
+    try:
+        fig.savefig(output_path, dpi=200, bbox_inches="tight", facecolor="white")
+        fig.savefig(str(Path(output_path).with_suffix(".pdf")),
+                    bbox_inches="tight", facecolor="white")
+        _debug(f"Correlation overview saved: {output_path}")
+    except Exception as exc:
+        _debug(f"Correlation overview save failed: {exc}")
+        output_path = None
+    finally:
+        plt.close(fig)
+    return output_path
+
+
 def save_correlation_plot(
     results: list,
     iq_file_path: str,
@@ -753,6 +957,7 @@ def save_correlation_plot(
     _debug(f"Number of E1B vs E6B comparison plots: {num_comparison_plots}")
     
     fig2_html = ""
+    fig2_obj = None
     if num_comparison_plots > 0:
         max_sp2 = 1.0 / max(num_comparison_plots - 1, 1)
         v_sp2 = min(0.15, max_sp2 * 0.9)
@@ -883,7 +1088,8 @@ def save_correlation_plot(
         )
         
         fig2_html = fig2.to_html(include_plotlyjs=False, full_html=False)
-    
+        fig2_obj = fig2
+
     # =========================================================================
     # Create HTML tables and output
     # =========================================================================
@@ -901,7 +1107,7 @@ def save_correlation_plot(
             kdi_text = f"KDI={recs_kdi}" if recs_kdi is not None else "KDI=auto"
             recs_info_html = f"""
     <div class="recs-info-box">
-        <strong>🔐 ECS Used:</strong> {ecs_filename} 
+        <strong>ECS Used:</strong> {ecs_filename}
         <span class="kdi-badge">{kdi_text}</span>
         <br><small style="color: #6c757d;">Source: {source}</small>
     </div>
@@ -939,7 +1145,7 @@ def save_correlation_plot(
         comparison_section = comparison_table_html
     if fig2_html and has_e1_data and has_e6b_data:
         comparison_section += f"""
-    <div class="section-title">🔬 E1B vs E6B Peak Comparison</div>
+    <div class="section-title">E1B vs E6B Peak Comparison</div>
     {fig2_html}
 """
     
@@ -974,7 +1180,7 @@ def save_correlation_plot(
     {recs_info_html}
     {summary_table_html}
     
-    <div class="section-title">📈 Individual Correlation Profiles</div>
+    <div class="section-title">Individual Correlation Profiles</div>
     {fig1_html}
     {comparison_section}
 </body>
@@ -983,12 +1189,57 @@ def save_correlation_plot(
     
     with open(plot_path, "w", encoding="utf-8") as f:
         f.write(full_html)
-    
+
     _debug(f"Plot saved to: {plot_path}")
-    
+
     if matplotlib_plots:
         _debug(f"MATLAB-style PNG plots saved: {matplotlib_plots}")
-    
+
+    # Combined SignalCorrelation figure: the multi-band correlation (fig1) and the
+    # E1B-vs-E6B peak comparison (fig2) joined into a SINGLE static image (high-res
+    # PNG + vector PDF), keeping their interactive look, for embedding in reports.
+    try:
+        import kaleido  # noqa: F401
+        width_px = 1300
+        n_rows1 = max(total_rows, 1)
+        fig1.update_layout(width=width_px, height=max(300 * n_rows1, 600))
+        img1 = plots_dir / f"_corr_fig1_{timestamp}.png"
+        fig1.write_image(str(img1), scale=2)
+        parts = [img1]
+        if fig2_obj is not None:
+            fig2_obj.update_layout(width=width_px,
+                                   height=max(360 * num_comparison_plots, 400))
+            img2 = plots_dir / f"_corr_fig2_{timestamp}.png"
+            fig2_obj.write_image(str(img2), scale=2)
+            parts.append(img2)
+
+        # Stack the two panels vertically into one image.
+        try:
+            from PIL import Image
+            ims = [Image.open(p).convert("RGB") for p in parts]
+            w = max(im.width for im in ims)
+            h = sum(im.height for im in ims)
+            canvas = Image.new("RGB", (w, h), "white")
+            y = 0
+            for im in ims:
+                canvas.paste(im, ((w - im.width) // 2, y))
+                y += im.height
+            combined = plots_dir / f"correlation_combined_{timestamp}.png"
+            canvas.save(str(combined))
+            canvas.save(str(plots_dir / f"correlation_combined_{timestamp}.pdf"),
+                        "PDF", resolution=200.0)
+            _debug(f"Combined correlation figure saved: {combined}")
+        except ImportError:
+            _debug("Pillow not installed -- skipping combined correlation image.")
+        finally:
+            for p in parts:
+                try:
+                    Path(p).unlink()
+                except OSError:
+                    pass
+    except ImportError:
+        _debug("kaleido not installed -- skipping combined correlation image.")
+
     return str(plot_path)
 
 
@@ -1073,7 +1324,7 @@ def _get_tables_css() -> str:
 def _build_summary_table(summary_rows: List[Dict]) -> str:
     """Build summary table HTML."""
     html = """
-    <div class="table-title">📊 Correlation Summary</div>
+    <div class="table-title">Correlation Summary</div>
     <table class="summary-table">
         <thead>
             <tr>
@@ -1102,7 +1353,7 @@ def _build_summary_table(summary_rows: List[Dict]) -> str:
 def _build_comparison_table(comparison_rows: List[Dict]) -> str:
     """Build comparison table HTML."""
     html = """
-    <div class="table-title">📐 E1B vs E6C Comparison (Same Satellite)</div>
+    <div class="table-title">E1B vs E6C Comparison (Same Satellite)</div>
     <table class="comparison-table">
         <thead>
             <tr>

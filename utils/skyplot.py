@@ -428,10 +428,19 @@ def generate_skyplot(
     Returns:
         Dictionary with visible satellites data and plot path
     """
-    import matplotlib
-    matplotlib.use('Agg')  # Non-interactive backend
-    import matplotlib.pyplot as plt
-    
+    # Matplotlib is only needed to render the PNG; the visible-satellite
+    # computation below is pure geometry. Make it optional so callers (e.g. the
+    # live monitor's "auto" PRN resolution, which consumes visible_satellites)
+    # still get the visible list when matplotlib is not installed.
+    try:
+        import matplotlib
+        matplotlib.use('Agg')  # Non-interactive backend
+        import matplotlib.pyplot as plt
+        _mpl_ok = True
+    except Exception:
+        plt = None
+        _mpl_ok = False
+
     visible_satellites = []
     all_satellites = []
     
@@ -466,7 +475,23 @@ def generate_skyplot(
     
     # Sort visible satellites by elevation descending (highest first)
     visible_satellites.sort(key=lambda s: s['elevation'], reverse=True)
-    
+
+    # Without matplotlib we still return the (geometry-only) visible list so
+    # callers like SignalCorrelation's "auto" PRN resolution work; just no PNG.
+    if not _mpl_ok:
+        return {
+            'visible_count': len(visible_satellites),
+            'total_count': len(all_satellites),
+            'visible_satellites': visible_satellites,
+            'plot_path': None,
+            'target_datetime': target_dt.isoformat(),
+            'user_location': {
+                'latitude': user_lat,
+                'longitude': user_lon,
+                'altitude': user_alt,
+            },
+        }
+
     # Create polar plot
     fig = plt.figure(figsize=(10, 10))
     ax = fig.add_subplot(111, projection='polar')

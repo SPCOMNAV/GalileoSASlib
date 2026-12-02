@@ -34,12 +34,57 @@ def _check_numpy() -> None:
 #  Replica generation
 # ---------------------------------------------------------------------------
 
+# Replica resampling mode (chip-rate -> sample-rate):
+#   "hold"   : zero-order hold / nearest-neighbour (chip_idx = floor(n*Rc/Fs)).
+#              Quantizes the chip-boundary positions to the sample grid, and the
+#              quantization bias differs between bands (E1: 19.55 samp/chip vs
+#              E6: 3.91 samp/chip), introducing a sub-sample E1-E6 relative offset.
+#   "area"   : area-weighted (integrate-and-dump) resampling. Keeps the replica
+#              +/-1 within each chip (no energy loss) and only weights the single
+#              sample straddling a chip / sub-carrier transition, giving the
+#              boundary sub-sample accuracy and removing the band-dependent bias.
+REPLICA_INTERP = "hold"
+
+
+def _resample_pm1_area(seq_pm1, fs_hz, rate_hz, num_samples):
+    """Area-weighted (integrate-and-dump) resampling of a +/-1 sequence.
+
+    Each output sample is the average of the +/-1 sequence over its sample
+    period. Within a chip the value stays +/-1 (no energy loss, unlike point
+    linear interpolation which ramps across the whole chip); only the sample
+    straddling a chip/sub-carrier transition takes a weighted value in [-1, 1].
+    This gives the chip boundary sub-sample accuracy and removes the
+    band-dependent floor() quantization bias. Assumes rate_hz < fs_hz (a sample
+    spans < 1 chip), true at 20 MHz for E1/E6 and their sub-carriers.
+    """
+    M = len(seq_pm1)
+    seq = np.asarray(seq_pm1, dtype=np.float32)
+    w = rate_hz / fs_hz                       # chip-units spanned by one sample
+    n = np.arange(num_samples)
+    s = n * w - 0.5 * w                        # sample window start (chip units)
+    e = s + w                                  # window end
+    i_s = np.floor(s).astype(np.int64)
+    i_e = np.floor(e).astype(np.int64)
+    out = np.zeros(num_samples, dtype=np.float32)
+    v0 = lambda i: seq[np.clip(i, 0, M - 1)]
+    same = (i_s == i_e)
+    out[same] = v0(i_s[same])
+    st = ~same                                 # window straddles one transition
+    if np.any(st):
+        b = i_e[st].astype(np.float64)         # transition position (chip units)
+        f1 = ((b - s[st]) / w).astype(np.float32)
+        f2 = ((e[st] - b) / w).astype(np.float32)
+        out[st] = f1 * v0(i_s[st]) + f2 * v0(i_e[st])
+    out[(n * w) >= M] = 0.0
+    return out
+
+
 def generate_sampled_replica(chips_pm1, chip_rate_hz: float, fs_hz: float, num_samples: int):
     """
     Generate sampled replica of spreading code.
 
-    Maps each sample index to the corresponding chip using nearest-neighbor
-    interpolation (chip_idx = floor(n * Rc / Fs)).
+    Maps each sample to the chip via zero-order hold (``REPLICA_INTERP="hold"``)
+    or sub-sample linear interpolation (``REPLICA_INTERP="linear"``).
 
     Args:
         chips_pm1: Spreading code chips in polar format (+1/-1)
@@ -54,7 +99,10 @@ def generate_sampled_replica(chips_pm1, chip_rate_hz: float, fs_hz: float, num_s
 
     L = len(chips_pm1)
     n = np.arange(num_samples)
-    chip_idx = np.floor(n * (chip_rate_hz / fs_hz)).astype(np.int64)
+    pos = n * (chip_rate_hz / fs_hz)
+    if REPLICA_INTERP == "area":
+        return _resample_pm1_area(chips_pm1, fs_hz, chip_rate_hz, num_samples)
+    chip_idx = np.floor(pos).astype(np.int64)
     valid_indices = chip_idx < L
     replica = np.zeros(num_samples, dtype=np.float32)
     replica[valid_indices] = chips_pm1[chip_idx[valid_indices]]
@@ -67,10 +115,11 @@ def generate_sampled_replica_boc(chips_pm1, chip_rate_hz: float, fs_hz: float,
     Generate sampled replica with BOC(m,n) modulation.
 
     BOC(m,n) uses a square-wave subcarrier at frequency m*1.023 MHz
-    with chip rate n*1.023 MHz.
+    with chip rate n*1.023 MHz. For Galileo E1-OS: BOC(1,1).
 
-    For Galileo E1-OS: BOC(1,1) means subcarrier at 1.023 MHz alternating
-    the sign of each chip at twice the chip rate.
+    Both the code and the sub-carrier honour ``REPLICA_INTERP`` ("hold" or
+    "linear"); linear interpolation removes the sub-sample quantization of the
+    chip and sub-carrier transitions.
 
     Args:
         chips_pm1: Spreading code chips in polar format (+1/-1)
@@ -87,15 +136,26 @@ def generate_sampled_replica_boc(chips_pm1, chip_rate_hz: float, fs_hz: float,
 
     L = len(chips_pm1)
     n = np.arange(num_samples)
-    chip_idx = np.floor(n * (chip_rate_hz / fs_hz)).astype(np.int64)
+    incr = chip_rate_hz / fs_hz
+    pos = n * incr
+    sc_pos = 2.0 * incr * n               # sub-carrier runs at twice the chip rate
+
+    if REPLICA_INTERP == "area":
+        code = _resample_pm1_area(chips_pm1, fs_hz, chip_rate_hz, num_samples)
+        # sub-carrier as the +/-1 sequence [-1, +1, -1, +1, ...] at twice Rc
+        K = int(num_samples * (2.0 * chip_rate_hz / fs_hz)) + 2
+        sc_seq = (np.arange(K) % 2).astype(np.float32) * 2.0 - 1.0  # -1,+1,-1,...
+        subcarrier = _resample_pm1_area(sc_seq, fs_hz, 2.0 * chip_rate_hz, num_samples)
+        return code * subcarrier
+
+    chip_idx = np.floor(pos).astype(np.int64)
     valid_indices = chip_idx < L
     replica = np.zeros(num_samples, dtype=np.float32)
     replica[valid_indices] = chips_pm1[chip_idx[valid_indices]]
 
     # BOC subcarrier: c = [-1, +1], index = floor(2 * incr * n) % 2
-    incr = chip_rate_hz / fs_hz
     c = np.array([-1, 1], dtype=np.float32)
-    idx = np.floor(2 * incr * n).astype(int) % 2
+    idx = np.floor(sc_pos).astype(int) % 2
     subcarrier = c[idx]
 
     return replica * subcarrier
@@ -608,17 +668,6 @@ def perform_acquisition(
         for n_coh_idx in range(nc_coherent):
             n_int = n_pdi_idx * nc_coherent + n_coh_idx  # 0-based
 
-            # --- acquisition window start ---
-            n_acq_ini = n_int * ns_block + cp_est_ini
-            if acas_mode and recs_delays_samples is not None:
-                n_acq_ini += int(recs_delays_samples[n_int])
-
-            # Extract signal window
-            sig_end = n_acq_ini + ns_acq_eff
-            if sig_end > len(signal_rx):
-                break
-            signal_acq = signal_rx[n_acq_ini:sig_end]
-
             # Absolute sample offset for phase-continuous Doppler wipe-off
             sample_offset = n_int * ns_seq
 
@@ -644,6 +693,30 @@ def perform_acquisition(
 
             # --- frequency-bin loop ---
             for f_idx, fd in enumerate(doppler_bins):
+
+                # --- code-Doppler-aware block window start ---
+                # The received code period is ns_block/(1+fd/fc). Striding the
+                # NPDI blocks by the NOMINAL ns_block lets them drift off the code
+                # epoch by ≈ n_int·ns_block·fd/fc samples, which biases the
+                # non-coherent peak by ~half that drift (the dominant E6B↔E6C
+                # residual). When code-Doppler correction is on we advance each
+                # block's window start by the Doppler-scaled period so every block
+                # stays aligned to the block-0 code phase (peak stays unbiased).
+                # The reported peak index is always relative to block 0 (cp_est_ini).
+                if correct_code_doppler and carrier_freq_hz > 0:
+                    n_acq_ini = cp_est_ini + int(round(
+                        n_int * ns_block / (1.0 + fd / carrier_freq_hz)))
+                else:
+                    n_acq_ini = cp_est_ini + n_int * ns_block
+                if acas_mode and recs_delays_samples is not None:
+                    n_acq_ini += int(recs_delays_samples[n_int])
+
+                sig_end = n_acq_ini + ns_acq_eff
+                if n_acq_ini < 0 or sig_end > len(signal_rx):
+                    # Block/bin falls outside the signal — skip (NPDI just sums
+                    # one fewer block for this bin); leaves the column at 0.
+                    continue
+                signal_acq = signal_rx[n_acq_ini:sig_end]
 
                 # Phase-continuous Doppler wipe-off
                 signal_wiped = doppler_wipeoff(

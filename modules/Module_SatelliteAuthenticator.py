@@ -329,6 +329,7 @@ def authenticate_measurement(
     ppsp_e1b_db: float = 0.0,
     ppsp_e6c_db: float = 0.0,
     prn: int = 0,
+    ref_period_samples: Optional[float] = None,
 ) -> AuthenticationResult:
     """
     Perform measurement authentication for a single PRN satellite.
@@ -400,7 +401,13 @@ def authenticate_measurement(
     # =========================================================================
     # E1B code: 4092 chips at 1.023 Mchips/s = 4ms period
     # At fs = 20 MHz: period = 20e6 × 4e-3 = 80,000 samples
-    e1b_period_samples = sample_rate_hz / E1_CHIP_RATE_HZ * E1_CODE_LENGTH_CHIPS
+    # When the reference signal is E6-B (in-situ same-band reference) the relevant
+    # code period is the E6 one (5115 chips → 1 ms → 20000 samples); the caller
+    # passes it via ref_period_samples so the phase wrap uses the right period.
+    e1b_period_samples = (
+        float(ref_period_samples) if ref_period_samples
+        else sample_rate_hz / E1_CHIP_RATE_HZ * E1_CODE_LENGTH_CHIPS
+    )
     
     # =========================================================================
     # STEP 2: Extract phase within E1B period (handle code periodicity)
@@ -607,6 +614,98 @@ def _export_publication_figures(
 
 
 def generate_e1b_e6c_peak_comparison(
+    correlation_profiles: Dict[str, Any],
+    auth_results: List[Dict[str, Any]],
+    gamma_auth_m: float,
+    sigma_auth_m: float,
+    sample_rate_hz: float,
+    output_path: Optional[Path] = None,
+    window_samples: int = 8,
+    interp_factor: int = 50,
+    reference_signal: str = "E1B",
+) -> Optional[str]:
+    """
+    Generate the code-delay comparison figure (reference vs E6-C, one per
+    authenticated PRN) with the publication style defined in the shared template
+    modules.correlation.peak_comparison_plot.plot_code_delay_comparison.
+
+    reference_signal: "E1B" (classic, cross-band) or "E6B" (in-situ, same-band
+    reference). Selects the comparison profile and the code period.
+
+    For each PRN: finds the E1-B code period that contains the E6-C peak, interpolates
+    the peaks with sub-sample precision, extracts the normalised profiles and
+    delegates the drawing to the template. The Delta shown is the authentication
+    residual (auth_results['delta_samples']) when available, otherwise the raw offset
+    between the interpolated peaks. Saves PDF + PNG and returns the paths joined by ';'.
+
+    (The previous Plotly backend is kept as _generate_e1b_e6c_peak_comparison_plotly.)
+    """
+    try:
+        from modules.correlation.metrics import interpolate_caf_peak_1d
+    except Exception:
+        from modules.correlation.signal_processing import interpolate_caf_peak_1d
+    from modules.correlation.peak_comparison_plot import (
+        plot_code_delay_comparison, profile_around_peak)
+
+    valid = [r for r in (auth_results or []) if r.get("delta_meters") is not None]
+    if not valid or not correlation_profiles:
+        return None
+
+    use_e6b_ref = str(reference_signal).upper() == "E6B"
+    if use_e6b_ref:
+        test_prefix = "E6B_PRN"
+        ref_period = int(sample_rate_hz / E6_CHIP_RATE_HZ * E6B_CODE_LENGTH_CHIPS)  # 20000 @20 MHz
+        test_label = "E6-B (public, same band)"
+        fbase = "e6b_e6c_peak_comparison_PRN"
+    else:
+        test_prefix = "E1B_PRN"
+        ref_period = int(sample_rate_hz / E1_CHIP_RATE_HZ * E1_CODE_LENGTH_CHIPS)   # 80000 @20 MHz
+        test_label = "E1-B (public, BOC)"
+        fbase = "e1b_e6c_peak_comparison_PRN"
+    outdir = Path(output_path) if output_path else Path(".")
+    outdir.mkdir(parents=True, exist_ok=True)
+
+    saved: List[str] = []
+    for r in valid:
+        prn = r["prn"]
+        e1k, e6k = f"{test_prefix}{prn}", f"E6C_PRN{prn}"
+        if e1k not in correlation_profiles or e6k not in correlation_profiles:
+            continue
+        e1 = np.asarray(correlation_profiles[e1k]["power"], dtype=np.float64)
+        e6 = np.asarray(correlation_profiles[e6k]["power"], dtype=np.float64)
+
+        # reference code period that contains the E6-C peak + interpolated peaks
+        e6c = int(np.argmax(e6))
+        tp = e6c // ref_period
+        ps = tp * ref_period
+        pe = min(ps + ref_period, e1.size)
+        e1c = (ps + int(np.argmax(e1[ps:pe]))) if pe > ps else int(np.argmax(e1))
+        e1pk, _ = interpolate_caf_peak_1d(e1, mode="quadratic-polynomial-3-points", peak_idx=e1c)
+        e6pk, _ = interpolate_caf_peak_1d(e6, mode="quadratic-polynomial-3-points", peak_idx=e6c)
+
+        x6, y6 = profile_around_peak(e6, e6c, e6pk)
+        x1, y1 = profile_around_peak(e1, e1c, e1pk)
+
+        # Delta to show: authentication residual if available, otherwise the raw offset
+        delta = r.get("delta_samples")
+        if delta is None:
+            delta = (e6pk % ref_period) - (e1pk % ref_period)
+            if delta > ref_period / 2:
+                delta -= ref_period
+            elif delta < -ref_period / 2:
+                delta += ref_period
+
+        try:
+            saved += plot_code_delay_comparison(
+                int(prn), x6, y6, x1, y1, float(delta), float(gamma_auth_m),
+                float(sample_rate_hz), outdir / f"{fbase}{prn}", test_label=test_label)
+        except Exception as e:
+            console_log("SatelliteAuthenticator", f"Warning: plot PRN{prn} failed: {e}")
+
+    return ";".join(saved) if saved else None
+
+
+def _generate_e1b_e6c_peak_comparison_plotly(
     correlation_profiles: Dict[str, Any],
     auth_results: List[Dict[str, Any]],
     gamma_auth_m: float,
@@ -999,13 +1098,22 @@ def generate_authentication_plots(
     if not valid_results:
         console_log("SatelliteAuthenticator", "No valid results to plot")
         return None
-    
+
+    # Reference signal used by the authenticator (E1B classic / E6B in-situ).
+    ref_sig = next((r.get("reference_signal") for r in valid_results
+                    if r.get("reference_signal")), "E1B")
+    _use_e6b_ref = str(ref_sig).upper() == "E6B"
+    test_prefix = "E6B_PRN" if _use_e6b_ref else "E1B_PRN"
+    test_short = "E6-B" if _use_e6b_ref else "E1-B"
+    panel2_period = (sample_rate_hz / E6_CHIP_RATE_HZ * E6B_CODE_LENGTH_CHIPS) if _use_e6b_ref \
+        else (sample_rate_hz / E1_CHIP_RATE_HZ * E1_CODE_LENGTH_CHIPS)
+
     # Create subplot figure
     fig = make_subplots(
         rows=2, cols=1,
         subplot_titles=(
             "Authentication Delta per PRN (|τ_E6 - τ̂_E6|)",
-            "E1B vs E6C Peak Alignment (within E1B period)"
+            f"{test_short} vs E6-C peak comparison (normalized correlation)"
         ),
         vertical_spacing=0.15,
         row_heights=[0.45, 0.55]
@@ -1056,55 +1164,65 @@ def generate_authentication_plots(
         )
     
     # ─────────────────────────────────────────────────────────────────────────
-    # Plot 2: E1B vs E6C markers (aligned at peaks)
+    # Plot 2: REAL normalized correlation peaks — E6-C (ref, at 0) vs the public
+    # reference signal (E1-B or E6-B), drawn at its measured offset Δ. Same data
+    # as the publication sciplot, but interactive. Falls back to markers only if
+    # the correlation power profiles are unavailable.
     # ─────────────────────────────────────────────────────────────────────────
-    
-    # E1B period in meters (for reference)
-    sample_rate_hz = 20e6
-    e1b_period_samples = sample_rate_hz / E1_CHIP_RATE_HZ * E1_CODE_LENGTH_CHIPS
-    e1b_period_meters = (e1b_period_samples / sample_rate_hz) * SPEED_OF_LIGHT
-    
-    for i, r in enumerate(valid_results):
-        prn = r["prn"]
-        e1b_m = r["code_delay_e1b_meters"]
-        e6c_m = r["code_delay_e6c_meters"]
-        delta_m = r["delta_meters"]
-        is_auth = r["authenticated"]
-        
-        # E1B marker (reference at 0)
-        fig.add_trace(
-            go.Scatter(
-                x=[0],
-                y=[0.5],
-                mode="markers+text",
-                marker=dict(size=15, color="#3498db", symbol="triangle-up"),
-                text=["E1B"],
-                textposition="top center",
-                name=f"PRN{prn} E1B",
-                showlegend=False,
-                hovertemplate=f"PRN {prn} E1B<br>Phase: {e1b_m:.2f}m<extra></extra>"
-            ),
-            row=2, col=1
-        )
-        
-        # E6C marker (with delta offset from E1B)
-        color = "#27ae60" if is_auth else "#e74c3c"
-        fig.add_trace(
-            go.Scatter(
-                x=[delta_m],
-                y=[0.5],
-                mode="markers+text",
-                marker=dict(size=15, color=color, symbol="triangle-down"),
-                text=["E6C"],
-                textposition="bottom center",
-                name=f"PRN{prn} E6C",
-                showlegend=False,
-                hovertemplate=f"PRN {prn} E6C<br>Δ: {delta_m:+.2f}m<extra></extra>"
-            ),
-            row=2, col=1
-        )
-    
-    # Authentication zone (green band around 0)
+    m_per_sample = SPEED_OF_LIGHT / sample_rate_hz
+    profiles = correlation_profiles or {}
+    period = int(round(panel2_period))
+    drew_profiles = False
+    if profiles:
+        from modules.correlation.peak_comparison_plot import profile_around_peak
+        try:
+            from modules.correlation.metrics import interpolate_caf_peak_1d as _interp
+        except Exception:
+            from modules.correlation.signal_processing import interpolate_caf_peak_1d as _interp
+        for r in valid_results:
+            prn = r["prn"]
+            tkey, e6key = f"{test_prefix}{prn}", f"E6C_PRN{prn}"
+            if tkey not in profiles or e6key not in profiles:
+                continue
+            e1 = np.asarray(profiles[tkey]["power"], dtype=np.float64)
+            e6 = np.asarray(profiles[e6key]["power"], dtype=np.float64)
+            e6c = int(np.argmax(e6))
+            tp = e6c // period; ps = tp * period; pe = min(ps + period, e1.size)
+            e1c = (ps + int(np.argmax(e1[ps:pe]))) if pe > ps else int(np.argmax(e1))
+            e1pk, _ = _interp(e1, mode="quadratic-polynomial-3-points", peak_idx=e1c)
+            e6pk, _ = _interp(e6, mode="quadratic-polynomial-3-points", peak_idx=e6c)
+            delta_s = r.get("delta_samples")
+            if delta_s is None:
+                delta_s = (e6pk % period) - (e1pk % period)
+                if delta_s > period / 2: delta_s -= period
+                elif delta_s < -period / 2: delta_s += period
+            x6, y6 = profile_around_peak(e6, e6c, e6pk, half=60)
+            x1, y1 = profile_around_peak(e1, e1c, e1pk, half=60)
+            col = "#27ae60" if r.get("authenticated") else "#e74c3c"
+            fig.add_trace(go.Scatter(
+                x=np.asarray(x6) * m_per_sample, y=y6, mode="lines",
+                line=dict(color="#C0392B", dash="dash", width=2),
+                name=f"PRN{prn} E6-C (decrypted ECS, ref.)"), row=2, col=1)
+            fig.add_trace(go.Scatter(
+                x=(np.asarray(x1) + float(delta_s)) * m_per_sample, y=y1, mode="lines",
+                line=dict(color=col, width=2),
+                name=f"PRN{prn} {test_short} (Δ={float(delta_s) * m_per_sample:+.2f} m)"),
+                row=2, col=1)
+            drew_profiles = True
+
+    if not drew_profiles:
+        # Fallback: simple markers at 0 (ref) and Δ (E6-C) if no profiles given.
+        for r in valid_results:
+            prn = r["prn"]; delta_m = r["delta_meters"]
+            col = "#27ae60" if r["authenticated"] else "#e74c3c"
+            fig.add_trace(go.Scatter(x=[0], y=[0.5], mode="markers+text",
+                marker=dict(size=15, color="#C0392B", symbol="triangle-up"),
+                text=["E6-C"], textposition="top center", showlegend=False), row=2, col=1)
+            fig.add_trace(go.Scatter(x=[delta_m], y=[0.5], mode="markers+text",
+                marker=dict(size=15, color=col, symbol="triangle-down"),
+                text=[test_short], textposition="bottom center", showlegend=False), row=2, col=1)
+
+    # Authentication zone (green band around 0 = E6-C peak)
     fig.add_vrect(
         x0=-gamma_auth_m,
         x1=gamma_auth_m,
@@ -1113,7 +1231,7 @@ def generate_authentication_plots(
         line_width=0,
         row=2, col=1
     )
-    
+
     # Threshold lines
     fig.add_vline(
         x=-gamma_auth_m,
@@ -1129,14 +1247,14 @@ def generate_authentication_plots(
         line_width=2,
         row=2, col=1
     )
-    
-    # Center line (E1B reference at 0)
+
+    # Center line (E6-C reference at 0)
     fig.add_vline(
         x=0,
         line_dash="solid",
-        line_color="#3498db",
+        line_color="#C0392B",
         line_width=1,
-        annotation_text="E1B peak",
+        annotation_text="E6-C peak",
         annotation_position="top",
         row=2, col=1
     )
@@ -1170,7 +1288,7 @@ def generate_authentication_plots(
     # X range for correlation plot: show ±3*gamma_auth around E1B peak (centered at 0)
     x_range_half = max(gamma_auth_m * 4, 60)  # At least ±60m or ±4*gamma
     fig.update_xaxes(
-        title_text="Relative position (meters) - E1B peak centered at 0",
+        title_text="Relative position (meters) — E6-C peak centered at 0",
         row=2, col=1,
         range=[-x_range_half, x_range_half]
     )
@@ -1222,6 +1340,9 @@ def generate_authentication_plots(
     comparison_plot_file = None
     if correlation_profiles:
         try:
+            # Reference signal used by the authenticator (E1B classic / E6B in-situ)
+            _ref_sig = next((r.get("reference_signal") for r in auth_results
+                             if r.get("reference_signal")), "E1B")
             comparison_plot_file = generate_e1b_e6c_peak_comparison(
                 correlation_profiles=correlation_profiles,
                 auth_results=auth_results,
@@ -1229,6 +1350,7 @@ def generate_authentication_plots(
                 sigma_auth_m=sigma_auth_m,
                 sample_rate_hz=sample_rate_hz,
                 output_path=output_path,
+                reference_signal=_ref_sig,
             )
         except Exception as e:
             console_log("SatelliteAuthenticator",
@@ -1245,6 +1367,10 @@ def _run_pipeline_legacy(
     config: Optional[Mapping[str, Any]] = None,
     *,
     correlation_results: Optional[Dict[str, Any]] = None,
+    ephemerides_data: Optional[Dict[str, Any]] = None,
+    receiver_lat: Optional[float] = None,
+    receiver_lon: Optional[float] = None,
+    epoch: Optional[datetime] = None,
     **kwargs,
 ) -> Dict[str, Any]:
     """
@@ -1340,7 +1466,52 @@ def _run_pipeline_legacy(
         config.get("receiver_offset_samples", defaults.get("receiver_offset_samples", 0.0)),
         0.0
     )
-    
+
+    # Deterministic δ_E1,E6 frequency-based correction (Eq.20 / Eq.24 + Appendix,
+    # Fernandez-Hernandez et al., TAES 2023):
+    #     δ_E1,E6 = BGD_sat,E1,E6 + I_E1 · (f1²/f6² − 1)
+    # The ionospheric differential between E1 and E6 scales with the frequency
+    # ratio (f1²/f6² − 1 ≈ 0.518): E6 is delayed *more* than E1 because the
+    # ionospheric delay is ∝ 1/f². Provide the deterministic E1 ionospheric delay
+    # (iono_e1_delay_m) and the satellite E1/E6 group delay (bgd_e1_e6_m), both in
+    # meters, to compensate the expected E1↔E6 code-delay offset before the test.
+    # This is the principled physical correction; it ADDS to the manual
+    # receiver_offset_samples (HWB_rx). Defaults 0 → no deterministic correction.
+    iono_e1_delay_m = coerce_float(config.get("iono_e1_delay_m", defaults.get("iono_e1_delay_m", 0.0)), 0.0)
+    bgd_e1_e6_m = coerce_float(config.get("bgd_e1_e6_m", defaults.get("bgd_e1_e6_m", 0.0)), 0.0)
+    iono_freq_factor = (F1_HZ / F6_HZ) ** 2 - 1.0  # ≈ 0.518
+    delta_e1_e6_freq_m = bgd_e1_e6_m + iono_e1_delay_m * iono_freq_factor
+
+    # NeQuick-G ionospheric correction (optional). When enabled, the per-PRN E1
+    # slant ionospheric delay I_E1 is computed from the broadcast ai0/ai1/ai2
+    # coefficients + satellite geometry and used as δI = I_E1·(f1²/f6²−1). The
+    # scalar iono_e1_delay_m above stays as a manual fallback/override.
+    iono_correction = str(config.get("iono_correction",
+                                     defaults.get("iono_correction", "off"))).lower()
+    receiver_altitude_m = coerce_float(
+        config.get("receiver_altitude_m", defaults.get("receiver_altitude_m", 0.0)), 0.0)
+    # Resolve the Galileo NeQuick-G coefficients: prefer the GAL line parsed from
+    # the same-day broadcast RINEX header (ephemerides_data.gal_iono, most
+    # accurate); fall back to the config override 'iono_gal_coeffs' when the
+    # downloaded header has been stripped (e.g. gfzrnx-merged files).
+    gal_coeffs = None
+    gal_coeffs_source = None
+    if isinstance(ephemerides_data, dict):
+        _gi = ephemerides_data.get("gal_iono")
+        if _gi and len(_gi) >= 3:
+            gal_coeffs = [float(_gi[0]), float(_gi[1]), float(_gi[2])]
+            gal_coeffs_source = "rinex"
+    if gal_coeffs is None:
+        _gal_override = str(config.get("iono_gal_coeffs", "") or "").strip()
+        if _gal_override:
+            try:
+                _p = [float(x) for x in _gal_override.replace(";", ",").split(",")]
+                if len(_p) >= 3:
+                    gal_coeffs = _p[:3]
+                    gal_coeffs_source = "config_override"
+            except ValueError:
+                gal_coeffs = None
+
     # Use custom sigma_auth or calculate from components (Eq.24)
     sigma_auth_override = config.get("sigma_auth_m")
     # Check for actual value (not empty string or None)
@@ -1367,18 +1538,41 @@ def _run_pipeline_legacy(
     # Build lookup tables by PRN and signal
     e1b_by_prn = {}
     e6c_by_prn = {}
-    
+    e6b_by_prn = {}
+
     for result in e1_results:
         if result.get("signal") == "E1B" and "error" not in result:
             prn = result.get("prn")
             if prn:
                 e1b_by_prn[prn] = result
-    
+
     for result in e6_results:
-        if result.get("signal") == "E6C" and "error" not in result:
-            prn = result.get("prn")
-            if prn:
-                e6c_by_prn[prn] = result
+        if "error" in result:
+            continue
+        prn = result.get("prn")
+        if not prn:
+            continue
+        if result.get("signal") == "E6C":
+            e6c_by_prn[prn] = result
+        elif result.get("signal") == "E6B":
+            e6b_by_prn[prn] = result
+
+    # ── Authentication reference signal ──────────────────────────────────────
+    # "AUTO" (default): follow the CHOSEN AUXILIARY BAND (ConfigInit.auxiliary_mode,
+    #   e.g. E1B/E1C → E1-B) — the standard SAS metric δ = τ_E6C − τ_E1B. So the
+    #   verdict and the plot always use whatever auxiliary band the user selected.
+    # "E1B": force the E1-B cross-band metric (carries the E1/E6 inter-frequency
+    #   bias BGD + iono·(f1²/f6²−1) + HWB_rx; compensate before thresholding).
+    # "E6B": in-situ same-band reference δ = τ_E6C − τ_E6B. E6-B and E6-C share the
+    #   SAME frequency/satellite, so BGD/iono/HWB cancel intrinsically — NO
+    #   calibration needed (authentic ⇒ E6C sits on E6B ⇒ δ ≈ 0). Diagnostic.
+    auth_reference = str(config.get("auth_reference_signal",
+                                    defaults.get("auth_reference_signal", "AUTO"))).upper()
+    if auth_reference in ("", "AUTO", "AUX", "AUXILIARY"):
+        # Resolve from the auxiliary band selected upstream (ConfigInit globals).
+        _aux = str(config.get("auxiliary_mode", "E1B")).upper()
+        auth_reference = "E6B" if _aux.startswith("E6") else "E1B"
+    e6_period_samples = sample_rate_hz / E6_CHIP_RATE_HZ * E6B_CODE_LENGTH_CHIPS
     
     # ─────────────────────────────────────────────────────────────────────────
     # E1-E6 Bias Compensation: δ_E1,E6 (Equation 14 from paper)
@@ -1439,7 +1633,67 @@ def _run_pipeline_legacy(
             raw_delta += e1b_period_samples
         
         raw_deltas[prn] = raw_delta
-    
+
+    # ── Per-PRN NeQuick-G ionospheric slant delay (E1) ───────────────────────
+    # Computed for every E1B/E6C pair when iono_correction == "nequick".  Each
+    # PRN gets its own I_E1 (depends on its elevation/azimuth), which feeds the
+    # per-PRN deterministic δ in the manual branch below.  In auto-calibrate
+    # mode it is reported for diagnostics only (the median already absorbs iono).
+    iono_by_prn: Dict[int, Dict[str, Any]] = {}
+    iono_e1_delay_by_prn: Dict[int, float] = {}
+    iono_status = "off"
+    if iono_correction == "nequick":
+        sat_positions = {}
+        if isinstance(ephemerides_data, dict):
+            sat_positions = ephemerides_data.get("satellite_positions") or {}
+        try:
+            from utils.ionosphere import estimate_iono_delay_e1_m, NEQUICK_AVAILABLE
+        except Exception:
+            estimate_iono_delay_e1_m, NEQUICK_AVAILABLE = None, False
+
+        if not NEQUICK_AVAILABLE:
+            iono_status = "nequick_unavailable"
+            console_log("SatelliteAuthenticator",
+                        "Iono correction requested but the 'nequick' package is not "
+                        "installed (pip install nequick); skipping iono correction.")
+        elif gal_coeffs is None:
+            iono_status = "no_gal_coeffs"
+            console_log("SatelliteAuthenticator",
+                        "Iono correction requested but no GAL coefficients available "
+                        "(RINEX header may be stripped); set 'iono_gal_coeffs' in config.")
+        elif receiver_lat is None or receiver_lon is None or epoch is None:
+            iono_status = "no_geometry"
+            console_log("SatelliteAuthenticator",
+                        "Iono correction requested but receiver position or epoch is "
+                        "missing; skipping iono correction.")
+        else:
+            iono_status = "applied"
+            for prn in sorted(set(e1b_by_prn) & set(e6c_by_prn)):
+                pos = (sat_positions.get(prn) or sat_positions.get(str(prn))
+                       or sat_positions.get(f"E{prn:02d}"))
+                if not pos:
+                    continue
+                try:
+                    info = estimate_iono_delay_e1_m(
+                        gal_coeffs[0], gal_coeffs[1], gal_coeffs[2],
+                        float(receiver_lat), float(receiver_lon), receiver_altitude_m,
+                        float(pos["x"]), float(pos["y"]), float(pos["z"]), epoch)
+                except Exception as exc:
+                    console_log("SatelliteAuthenticator",
+                                f"PRN {prn}: NeQuick iono failed: {exc}")
+                    continue
+                iono_by_prn[prn] = info
+                if info.get("available") and info.get("iono_e1_m") is not None:
+                    iono_e1_delay_by_prn[prn] = float(info["iono_e1_m"])
+                    console_log("SatelliteAuthenticator",
+                                f"PRN {prn}: NeQuick STEC={info.get('stec_tecu'):.1f} TECU "
+                                f"(elev {info.get('elevation_deg'):.1f}°) → I_E1={info['iono_e1_m']:.2f} m → "
+                                f"δI=I_E1·{iono_freq_factor:.3f}={info['iono_e1_m']*iono_freq_factor:.2f} m")
+
+    # Per-PRN deterministic δ_E1,E6 (samples). Empty unless NeQuick produced a
+    # value; the loop falls back to the scalar delta_e1_e6_samples otherwise.
+    delta_e1_e6_samples_by_prn: Dict[int, float] = {}
+
     if auto_calibrate and raw_deltas:
         # Estimate combined bias as the median of raw deltas across all PRNs
         # This captures: HWB_rx + mean(BGD) + mean(δI)
@@ -1476,12 +1730,58 @@ def _run_pipeline_legacy(
             ),
         }
     else:
-        delta_e1_e6_samples = receiver_offset_samples
+        # δ_E1,E6 = HWB_rx (receiver_offset_samples) + BGD + I_E1·(f1²/f6²−1)
+        # Scalar version (manual iono_e1_delay_m) — used as fallback for PRNs
+        # without a NeQuick value.
+        delta_freq_samples = (delta_e1_e6_freq_m / SPEED_OF_LIGHT) * sample_rate_hz
+        delta_e1_e6_samples = receiver_offset_samples + delta_freq_samples
+        if abs(delta_e1_e6_freq_m) > 1e-9:
+            console_log("SatelliteAuthenticator",
+                       f"Deterministic δ_E1,E6 (Eq.20): BGD={bgd_e1_e6_m:.2f} m + "
+                       f"I_E1·(f1²/f6²−1)={iono_e1_delay_m:.2f}·{iono_freq_factor:.3f}="
+                       f"{iono_e1_delay_m*iono_freq_factor:.2f} m → δ_freq={delta_e1_e6_freq_m:.2f} m "
+                       f"({delta_freq_samples:+.3f} smp); + HWB_rx={receiver_offset_samples:+.3f} smp")
+
+        # Per-PRN deterministic δ using the NeQuick-G I_E1 of each satellite.
+        for _prn, _i_e1 in iono_e1_delay_by_prn.items():
+            _d_freq_m = bgd_e1_e6_m + _i_e1 * iono_freq_factor
+            delta_e1_e6_samples_by_prn[_prn] = (
+                receiver_offset_samples + (_d_freq_m / SPEED_OF_LIGHT) * sample_rate_hz)
+        if delta_e1_e6_samples_by_prn:
+            console_log("SatelliteAuthenticator",
+                        f"NeQuick-G per-PRN δ_E1,E6 applied to "
+                        f"{len(delta_e1_e6_samples_by_prn)} PRN(s): "
+                        + ", ".join(f"PRN{p}={(v/sample_rate_hz)*SPEED_OF_LIGHT:+.2f} m"
+                                    for p, v in delta_e1_e6_samples_by_prn.items()))
+
         receiver_offset_info = {
             "method": "manual",
-            "offset_samples": receiver_offset_samples,
-            "offset_meters": (receiver_offset_samples / sample_rate_hz) * SPEED_OF_LIGHT,
-            "note": "Manual receiver offset (δ_E1,E6 per Galileo SAS paper Eq.14). Set via 'receiver_offset_samples' config."
+            "offset_samples": delta_e1_e6_samples,
+            "offset_meters": (delta_e1_e6_samples / sample_rate_hz) * SPEED_OF_LIGHT,
+            "hwbrx_samples": receiver_offset_samples,
+            "delta_freq_meters": delta_e1_e6_freq_m,
+            "bgd_e1_e6_m": bgd_e1_e6_m,
+            "iono_e1_delay_m": iono_e1_delay_m,
+            "iono_freq_factor": iono_freq_factor,
+            "iono_correction": iono_correction,
+            "iono_status": iono_status,
+            "gal_iono_coeffs": gal_coeffs,
+            "gal_iono_coeffs_source": gal_coeffs_source,
+            "iono_by_prn": {
+                str(p): {
+                    "iono_e1_m": info.get("iono_e1_m"),
+                    "delta_i_e1_e6_m": (info.get("iono_e1_m") * iono_freq_factor
+                                        if info.get("iono_e1_m") is not None else None),
+                    "stec_tecu": info.get("stec_tecu"),
+                    "vtec_tecu": info.get("vtec_tecu"),
+                    "elevation_deg": info.get("elevation_deg"),
+                }
+                for p, info in iono_by_prn.items()
+            },
+            "note": ("δ_E1,E6 = HWB_rx + BGD + I_E1·(f1²/f6²−1) per Galileo SAS paper "
+                     "(Eq.20/24, TAES 2023). HWB_rx via 'receiver_offset_samples'; "
+                     "BGD via 'bgd_e1_e6_m'; E1 iono delay via NeQuick-G (per PRN) or "
+                     "the scalar 'iono_e1_delay_m' fallback.")
         }
     
     # Authenticate each PRN that has both E1B and E6C results
@@ -1490,24 +1790,28 @@ def _run_pipeline_legacy(
     failed_count = 0
     skipped_count = 0
     
-    all_prns = set(e1b_by_prn.keys()) | set(e6c_by_prn.keys())
-    
+    use_e6b_ref = auth_reference == "E6B"
+    ref_name = "E6B" if use_e6b_ref else "E1B"
+    ref_by_prn = e6b_by_prn if use_e6b_ref else e1b_by_prn
+    all_prns = set(ref_by_prn.keys()) | set(e6c_by_prn.keys())
+
     for prn in sorted(all_prns):
-        e1b = e1b_by_prn.get(prn)
+        ref = ref_by_prn.get(prn)
         e6c = e6c_by_prn.get(prn)
-        
-        # Need both E1B and E6C for authentication
-        if e1b is None or e6c is None:
+
+        # Need both the reference signal and E6C for authentication
+        if ref is None or e6c is None:
             skipped_count += 1
             authentication_results.append({
                 "prn": prn,
                 "authenticated": None,
-                "status": f"SKIPPED: Missing {'E1B' if e1b is None else 'E6C'} result",
-                "e1b_available": e1b is not None,
+                "status": f"SKIPPED: Missing {ref_name if ref is None else 'E6C'} result",
+                "reference_signal": ref_name,
+                "ref_available": ref is not None,
                 "e6c_available": e6c is not None,
             })
             continue
-        
+
         # Check if E6C used encrypted code (ECS) - required for authentication
         # Galileo SAS authentication only works with the encrypted spreading code
         e6c_mode = e6c.get("mode", "unknown")
@@ -1519,56 +1823,82 @@ def _run_pipeline_legacy(
                 "status": f"SKIPPED: E6C uses public code (requires ECS for Galileo SAS authentication)",
                 "e6c_mode": e6c_mode,
             })
-            console_log("SatelliteAuthenticator", 
+            console_log("SatelliteAuthenticator",
                        f"PRN {prn}: Skipped - E6C uses public code. Add PRN to svid_encrypted for authentication.")
             continue
-        
-        # Check signal quality
-        snr_e1b = e1b.get("snr_output_db", e1b.get("snr_db", 0.0))
+
+        # Check signal quality (reference signal + E6C)
+        snr_ref = ref.get("snr_output_db", ref.get("snr_db", 0.0))
         snr_e6c = e6c.get("snr_output_db", e6c.get("snr_db", 0.0))
-        ppsp_e1b = e1b.get("ppsp_db", 0.0)
+        ppsp_ref = ref.get("ppsp_db", 0.0)
         ppsp_e6c = e6c.get("ppsp_db", 0.0)
-        
-        if snr_e1b < min_snr_db or snr_e6c < min_snr_db:
+
+        if snr_ref < min_snr_db or snr_e6c < min_snr_db:
             skipped_count += 1
             authentication_results.append({
                 "prn": prn,
                 "authenticated": None,
-                "status": f"SKIPPED: Low SNR (E1B={snr_e1b:.1f}dB, E6C={snr_e6c:.1f}dB < {min_snr_db}dB)",
-                "snr_e1b_db": snr_e1b,
+                "status": f"SKIPPED: Low SNR ({ref_name}={snr_ref:.1f}dB, E6C={snr_e6c:.1f}dB < {min_snr_db}dB)",
+                "reference_signal": ref_name,
+                "snr_e1b_db": snr_ref,
                 "snr_e6c_db": snr_e6c,
             })
             continue
-        
-        # Get code delays (peak indices)
-        # Use same-period matched E1B peak when available (code-Doppler
-        # compensation).  See Module_SignalCorrelation.py for details.
-        delay_e1b = e1b.get("peak_index_interp_matched",
-                           e1b.get("peak_index_interp", e1b.get("peak_index", 0)))
+
+        # Get code delays (peak indices).
+        # E1B reference: use the same-period matched peak (code-Doppler / range-
+        #   rate compensation). E6B reference: same E6 band as E6C, so the peak is
+        #   measured at the ECS epoch directly (no cross-band propagation needed).
+        if use_e6b_ref:
+            delay_ref = ref.get("peak_index_interp", ref.get("peak_index", 0))
+            # Same-band reference ⇒ BGD/iono/HWB cancel ⇒ no deterministic bias,
+            # and the relevant code period is the E6 one (1 ms / 20000 smp @20 MHz).
+            delta_for_test = 0.0
+            ref_period = e6_period_samples
+        else:
+            delay_ref = ref.get("peak_index_interp_matched",
+                                ref.get("peak_index_interp", ref.get("peak_index", 0)))
+            # Per-PRN deterministic δ (NeQuick-G iono) when available, else scalar.
+            delta_for_test = delta_e1_e6_samples_by_prn.get(prn, delta_e1_e6_samples)
+            ref_period = None
         delay_e6c = e6c.get("peak_index_interp", e6c.get("peak_index", 0))
-        
+
         # Perform authentication
         auth_result = authenticate_measurement(
-            code_delay_e1b_samples=delay_e1b,
+            code_delay_e1b_samples=delay_ref,
             code_delay_e6c_samples=delay_e6c,
             sample_rate_hz=sample_rate_hz,
             gamma_auth_m=gamma_auth,
             sigma_auth_m=sigma_auth,
             kappa=kappa,
-            delta_e1_e6_samples=delta_e1_e6_samples,
-            snr_e1b_db=snr_e1b,
+            delta_e1_e6_samples=delta_for_test,
+            snr_e1b_db=snr_ref,
             snr_e6c_db=snr_e6c,
-            ppsp_e1b_db=ppsp_e1b,
+            ppsp_e1b_db=ppsp_ref,
             ppsp_e6c_db=ppsp_e6c,
             prn=prn,
+            ref_period_samples=ref_period,
         )
-        
+
+        result_dict = auth_result.to_dict()
+        result_dict["reference_signal"] = ref_name
+        _ii = iono_by_prn.get(prn)
+        if _ii is not None:
+            _i_e1 = _ii.get("iono_e1_m")
+            result_dict["iono_correction"] = {
+                "applied": (not use_e6b_ref) and (prn in delta_e1_e6_samples_by_prn),
+                "iono_e1_m": _i_e1,
+                "delta_i_e1_e6_m": (_i_e1 * iono_freq_factor if _i_e1 is not None else None),
+                "stec_tecu": _ii.get("stec_tecu"),
+                "vtec_tecu": _ii.get("vtec_tecu"),
+                "elevation_deg": _ii.get("elevation_deg"),
+            }
         if auth_result.authenticated:
             authenticated_count += 1
         else:
             failed_count += 1
-        
-        authentication_results.append(auth_result.to_dict())
+
+        authentication_results.append(result_dict)
     
     # Calculate overall position authentication (equation 22)
     # Position is authenticated if all measurements are authenticated
@@ -1685,11 +2015,55 @@ def run_pipeline(
     artifacts: plot (auto_open)
     """
     inputs = dict(inputs or {})
+    g = dict(globals or {})
+    # Make the chosen auxiliary band available so auth_reference_signal="AUTO"
+    # can follow it (the verdict + plot use the selected auxiliary band).
+    cfg = dict(config or {})
+    if g.get("auxiliary_mode") and "auxiliary_mode" not in cfg:
+        cfg["auxiliary_mode"] = g.get("auxiliary_mode")
+
+    # ── Inputs for the NeQuick-G ionospheric correction ──────────────────────
+    # Receiver position (lat/lon from the snapshot filename; alt from config),
+    # measurement epoch and the broadcast ephemerides (satellite positions +
+    # GAL iono coeffs) feed the per-PRN δI = I_E1·(f1²/f6²−1) compensation.
+    ephem = inputs.get("ephemerides_data")
+    rx_lat = rx_lon = None
+    epoch_dt = None
+    try:
+        from utils.snapshot_naming import (
+            extract_location_from_snapshot_filename as _loc,
+            extract_datetime_from_snapshot_filename as _dt,
+        )
+        _rf = g.get("rf_input_path_e1") or g.get("rf_input_path_e6") or ""
+        rx_lat, rx_lon = _loc(_rf)
+        if isinstance(ephem, dict) and ephem.get("target_datetime"):
+            try:
+                epoch_dt = datetime.fromisoformat(
+                    str(ephem["target_datetime"]).replace("Z", "+00:00"))
+            except (ValueError, AttributeError):
+                epoch_dt = None
+        if epoch_dt is None and _rf:
+            epoch_dt = _dt(_rf)
+    except Exception:
+        pass
+
     raw = _run_pipeline_legacy(
-        config=config,
+        config=cfg,
         correlation_results=inputs.get("correlation_results"),
+        ephemerides_data=ephem,
+        receiver_lat=rx_lat,
+        receiver_lon=rx_lon,
+        epoch=epoch_dt,
     )
+    # Auto-open the code-delay comparison HTML (embeds the publication PDF) when
+    # available — that is the figure the user evaluates; fall back to the plotly
+    # analysis dashboard otherwise.
     plot_path = raw.get("plot_file") if isinstance(raw, dict) else None
+    comparison = raw.get("comparison_plot_file") if isinstance(raw, dict) else None
+    if comparison:
+        _html = [p for p in str(comparison).split(";") if p.lower().endswith(".html")]
+        if _html:
+            plot_path = _html[0]
     return {
         "outputs": {
             "authentication_results": raw,

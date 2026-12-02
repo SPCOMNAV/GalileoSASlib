@@ -60,10 +60,22 @@
           "default": "off",
           "path": "auxiliary_mode",
           "options": [
-            {"label": "Off", "value": "off"},
-            {"label": "E1-B", "value": "E1B"},
-            {"label": "E1-C", "value": "E1C"},
-            {"label": "E6-B", "value": "E6B"}
+            {
+              "label": "Off",
+              "value": "off"
+            },
+            {
+              "label": "E1-B",
+              "value": "E1B"
+            },
+            {
+              "label": "E1-C",
+              "value": "E1C"
+            },
+            {
+              "label": "E6-B",
+              "value": "E6B"
+            }
           ],
           "help": "Select auxiliary signal band (E1-B, E1-C, E6-B)"
         }
@@ -127,8 +139,14 @@
           "default": 1,
           "path": "recs_kdi",
           "options": [
-            {"label": "0 - Current Key", "value": 0},
-            {"label": "1 - Next Key", "value": 1}
+            {
+              "label": "0 - Current Key",
+              "value": 0
+            },
+            {
+              "label": "1 - Next Key",
+              "value": 1
+            }
           ],
           "help": "Key Delay Indicator: 0=use current key, 1=use next key"
         },
@@ -243,7 +261,10 @@
           "help": "Path to E1 band (1575.42 MHz) IQ recording - required for E1-B or E1-C auxiliary mode",
           "dependsOn": {
             "field": "auxiliary_mode",
-            "value": ["E1B", "E1C"]
+            "value": [
+              "E1B",
+              "E1C"
+            ]
           }
         },
         {
@@ -277,7 +298,11 @@
           "width": 6,
           "default": 0.0,
           "path": "gst_start_time_sec",
-          "props": {"type": "number", "min": 0, "step": 1},
+          "props": {
+            "type": "number",
+            "min": 0,
+            "step": 1
+          },
           "help": "Manual GST override in seconds since the Galileo epoch. Leave 0 to derive from the snapshot timestamp."
         },
         {
@@ -323,6 +348,16 @@
             "field": "save_config_on_run",
             "value": true
           }
+        },
+        {
+          "id": "ephemerides_before_correlation",
+          "label": "Ephemerides before Signal Correlation (Doppler assist)",
+          "type": "boolean",
+          "component": "checkbox",
+          "width": 12,
+          "default": false,
+          "path": "ephemerides_before_correlation",
+          "help": "WARNING - ADVANCED / NON-DEFAULT ORDER. When ON, EphemeridesManagement runs BEFORE SignalCorrelation so its per-PRN predicted range rate (-> Doppler) can narrow the correlation search window (pair with SignalCorrelation.use_ephemeris_doppler). This CHANGES the pipeline execution order; keep FALSE for compatibility with existing/older pipelines. Default: false."
         }
       ]
     }
@@ -343,6 +378,10 @@
   ],
   "result_display": {
     "type": "summary",
-    "fields": ["status", "message", "exported_config"]
+    "fields": [
+      "status",
+      "message",
+      "exported_config"
+    ]
   }
 }

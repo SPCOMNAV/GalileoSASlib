@@ -15,6 +15,33 @@ import dash_bootstrap_components as dbc
 from ui.core.config import BASE_DIR
 
 
+def _latest_execution_plot(pattern: str) -> Optional[str]:
+    """Return the most recent plot matching ``pattern`` under
+    ``executions/*/plots/`` (by mtime), or None. Used as a fallback so the UI
+    shows the CURRENT run's plot instead of a stale one when the result dict
+    does not carry an explicit path."""
+    executions_dir = BASE_DIR / "executions"
+    if not executions_dir.exists():
+        return None
+    matches = list(executions_dir.glob(f"*/plots/{pattern}"))
+    if not matches:
+        return None
+    return str(max(matches, key=lambda p: p.stat().st_mtime))
+
+
+def _latest_execution_plots(pattern: str) -> list:
+    """Return ALL plots matching ``pattern`` in the most recent execution's
+    plots/ dir (one file per PRN), sorted by name. Empty list if none."""
+    executions_dir = BASE_DIR / "executions"
+    if not executions_dir.exists():
+        return []
+    matches = list(executions_dir.glob(f"*/plots/{pattern}"))
+    if not matches:
+        return []
+    newest_dir = max(matches, key=lambda p: p.stat().st_mtime).parent
+    return sorted(str(p) for p in newest_dir.glob(pattern))
+
+
 def build_almanac_skyplot(almanac_data: Optional[Dict[str, Any]]) -> Any:
     """
     Build skyplot image display for AlmanacManagement block.
@@ -111,11 +138,18 @@ def build_signal_corr_plot(signal_corr_data: Optional[Dict[str, Any]]) -> Any:
         Dash HTML component or no_update
     """
     plot_path = None
-    
+
     if signal_corr_data:
+        # Contract-1.0 result keeps the path in artifacts.plot; the legacy dict
+        # has it at the top level as plot_path.
         plot_path = signal_corr_data.get("plot_path")
-    
-    # Try to find latest plot if not in data
+        if not plot_path:
+            plot_path = (signal_corr_data.get("artifacts") or {}).get("plot")
+
+    # Fallback: most recent correlation plot from the latest execution, then
+    # the legacy datasetION location.
+    if not plot_path:
+        plot_path = _latest_execution_plot("correlation_*.html")
     if not plot_path:
         plots_dir = BASE_DIR / "results" / "datasetION" / "plots"
         if plots_dir.exists():
@@ -168,13 +202,19 @@ def build_authenticator_plot(authenticator_data: Optional[Dict[str, Any]]) -> An
         Dash HTML component with results and plots
     """
     components = []
-    plot_path = None
-    
+
+    # Unwrap contract-1.0 result {outputs, artifacts, summary(dict), data} into the
+    # flat legacy dict the rest of this function expects (summary as a string,
+    # position_authenticated/…, plot_file at top level).
+    if isinstance(authenticator_data, dict) and isinstance(authenticator_data.get("summary"), dict):
+        authenticator_data = (
+            authenticator_data.get("data")
+            or authenticator_data.get("outputs", {}).get("authentication_results")
+            or authenticator_data
+        )
+
     # Build authentication summary from data
     if authenticator_data:
-        # Check for plot_path or plot_file (both names used in different versions)
-        plot_path = authenticator_data.get("plot_path") or authenticator_data.get("plot_file")
-        
         # Build summary card
         position_auth = authenticator_data.get("position_authenticated", False)
         auth_count = authenticator_data.get("authenticated_count", 0)
@@ -182,20 +222,22 @@ def build_authenticator_plot(authenticator_data: Optional[Dict[str, Any]]) -> An
         skipped_count = authenticator_data.get("skipped_count", 0)
         total_prns = authenticator_data.get("total_prns", 0)
         summary_text = authenticator_data.get("summary", "No summary available")
+        if not isinstance(summary_text, str):
+            summary_text = str(summary_text)
         
         # Determine color based on authentication result
         if position_auth:
             color = "success"
             icon = "fa-check-circle"
-            title = "✅ POSITION AUTHENTICATED"
+            title = "POSITION AUTHENTICATED"
         elif failed_count > 0:
             color = "danger"
             icon = "fa-times-circle"
-            title = "❌ AUTHENTICATION FAILED"
+            title = "AUTHENTICATION FAILED"
         else:
             color = "warning"
             icon = "fa-exclamation-triangle"
-            title = "⚠️ UNABLE TO AUTHENTICATE"
+            title = "UNABLE TO AUTHENTICATE"
         
         # Config info
         config = authenticator_data.get("config", {})
@@ -217,9 +259,9 @@ def build_authenticator_plot(authenticator_data: Optional[Dict[str, Any]]) -> An
                     dbc.Col([
                         html.Strong("Satellites:"),
                         html.Div([
-                            dbc.Badge(f"✓ {auth_count} Authenticated", color="success", className="me-1"),
-                            dbc.Badge(f"✗ {failed_count} Failed", color="danger", className="me-1") if failed_count > 0 else None,
-                            dbc.Badge(f"○ {skipped_count} Skipped", color="secondary", className="me-1") if skipped_count > 0 else None,
+                            dbc.Badge(f"{auth_count} Authenticated", color="success", className="me-1"),
+                            dbc.Badge(f"{failed_count} Failed", color="danger", className="me-1") if failed_count > 0 else None,
+                            dbc.Badge(f"{skipped_count} Skipped", color="secondary", className="me-1") if skipped_count > 0 else None,
                         ]),
                     ], md=4),
                     dbc.Col([
@@ -249,11 +291,11 @@ def build_authenticator_plot(authenticator_data: Optional[Dict[str, Any]]) -> An
                 snr_e6c = prn_res.get("snr_e6c_db", 0)
                 
                 if auth is True:
-                    badge = dbc.Badge("✓ AUTH", color="success")
+                    badge = dbc.Badge("AUTH", color="success")
                 elif auth is False:
-                    badge = dbc.Badge("✗ FAIL", color="danger")
+                    badge = dbc.Badge("FAIL", color="danger")
                 else:
-                    badge = dbc.Badge("○ SKIP", color="secondary")
+                    badge = dbc.Badge("SKIP", color="secondary")
                 
                 table_rows.append(html.Tr([
                     html.Td(f"PRN {prn}"),
@@ -277,89 +319,52 @@ def build_authenticator_plot(authenticator_data: Optional[Dict[str, Any]]) -> An
             ], bordered=True, hover=True, striped=True, size="sm", className="mb-3")
             components.append(results_table)
     
-    # Try to find latest plot if not in data
-    if not plot_path:
-        auth_results_dir = BASE_DIR / "results" / "authentication"
-        if auth_results_dir.exists():
-            # Search for both naming patterns: authentication_plot_*.html and acas_auth_*.html
-            plot_files = sorted(auth_results_dir.glob("authentication_plot_*.html"), reverse=True)
-            if not plot_files:
-                plot_files = sorted(auth_results_dir.glob("acas_auth_*.html"), reverse=True)
-            if plot_files:
-                plot_path = str(plot_files[0])
-    
-    # Add plot if available
-    if plot_path:
-        plot_path_obj = Path(plot_path)
-        if plot_path_obj.exists():
-            try:
-                with open(plot_path_obj, "r", encoding="utf-8") as f:
-                    html_content = f.read()
-                
-                components.append(html.Div([
-                    dbc.Alert(
-                        [
-                            html.I(className="fas fa-chart-bar me-2"),
-                            f"Authentication Plots - {plot_path_obj.name}",
-                        ],
-                        color="info",
-                        className="mb-2",
-                    ),
-                    html.Iframe(
-                        srcDoc=html_content,
+    # E1B vs E6C peak comparison plot(s) -- the ONLY plot shown for this block.
+    # The module returns a ";"-joined list of formats (html;pdf;png;tex) per PRN;
+    # we render the PNG of each PRN. (The .html embeds the PDF by a relative path
+    # that does not resolve inside an iframe srcDoc, and the Plotly analysis
+    # dashboard is intentionally NOT shown here.)
+    comparison_raw = authenticator_data.get("comparison_plot_file") if authenticator_data else None
+    comparison_parts = [p for p in str(comparison_raw).split(";") if p] if comparison_raw else []
+    comparison_pngs = [p for p in comparison_parts if p.lower().endswith(".png")]
+
+    # Fallback: the comparison PNGs of the latest execution (one per PRN).
+    if not comparison_pngs:
+        comparison_pngs = (_latest_execution_plots("e1b_e6c_peak_comparison_PRN*.png")
+                           or _latest_execution_plots("e6b_e6c_peak_comparison_PRN*.png"))
+
+    for png in comparison_pngs:
+        png_obj = Path(png)
+        if not png_obj.exists():
+            continue
+        try:
+            with open(png_obj, "rb") as f:
+                img_data = base64.b64encode(f.read()).decode("utf-8")
+            components.append(html.Div([
+                dbc.Alert(
+                    [
+                        html.I(className="fas fa-wave-square me-2"),
+                        f"E1B vs E6C Peak Comparison - {png_obj.name}",
+                    ],
+                    color="primary",
+                    className="mb-2 mt-3",
+                ),
+                html.Div(
+                    html.Img(
+                        src=f"data:image/png;base64,{img_data}",
                         style={
-                            "width": "100%",
-                            "height": "800px",
+                            "maxWidth": "100%",
+                            "height": "auto",
                             "border": "1px solid #dee2e6",
                             "borderRadius": "4px",
                         },
                     ),
-                ]))
-            except Exception as e:
-                components.append(dbc.Alert(f"Error loading plot: {e}", color="warning"))
-    
-    # E1B vs E6C peak comparison plot
-    comparison_plot_path = None
-    if authenticator_data:
-        comparison_plot_path = authenticator_data.get("comparison_plot_file")
-    
-    # Try to find latest comparison plot if not in data
-    if not comparison_plot_path:
-        auth_results_dir = BASE_DIR / "results" / "authentication"
-        if auth_results_dir.exists():
-            comp_files = sorted(auth_results_dir.glob("auth_peak_comparison_*.html"), reverse=True)
-            if comp_files:
-                comparison_plot_path = str(comp_files[0])
-    
-    if comparison_plot_path:
-        comp_path_obj = Path(comparison_plot_path)
-        if comp_path_obj.exists():
-            try:
-                with open(comp_path_obj, "r", encoding="utf-8") as f:
-                    comp_html = f.read()
-                
-                components.append(html.Div([
-                    dbc.Alert(
-                        [
-                            html.I(className="fas fa-wave-square me-2"),
-                            f"E1B vs E6C Peak Comparison - {comp_path_obj.name}",
-                        ],
-                        color="primary",
-                        className="mb-2 mt-3",
-                    ),
-                    html.Iframe(
-                        srcDoc=comp_html,
-                        style={
-                            "width": "100%",
-                            "height": "750px",
-                            "border": "1px solid #dee2e6",
-                            "borderRadius": "4px",
-                        },
-                    ),
-                ]))
-            except Exception as e:
-                components.append(dbc.Alert(f"Error loading comparison plot: {e}", color="warning"))
-    
+                    style={"textAlign": "center"},
+                ),
+            ]))
+        except Exception as e:
+            components.append(dbc.Alert(f"Error loading comparison plot: {e}", color="warning"))
+
     # Return components or empty message
     if components:
         return html.Div(components)

@@ -26,8 +26,14 @@
           "default": "ct_snapshot",
           "path": "pvt_algorithm",
           "options": [
-            {"label": "CT Snapshot (Doppler + PRange)", "value": "ct_snapshot"},
-            {"label": "Standard Least Squares (4-state)", "value": "least_squares"}
+            {
+              "label": "CT Snapshot (Doppler + PRange)",
+              "value": "ct_snapshot"
+            },
+            {
+              "label": "Standard Least Squares (4-state)",
+              "value": "least_squares"
+            }
           ],
           "help": "CT Snapshot uses 5-state CT-Doppler → CT-PRange. Standard LS is a 4-state fallback."
         },

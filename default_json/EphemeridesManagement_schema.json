@@ -6,7 +6,8 @@
     "snapshot_path_e1"
   ],
   "produces": [
-    "ephemerides_data"
+    "ephemerides_data",
+    "predicted_range_rate_mps"
   ],
   "artifacts": {},
   "execution": {},
@@ -25,8 +26,14 @@
           "default": "broadcast",
           "path": "ephemerides_type",
           "options": [
-            {"label": "Broadcast (Real-time, meter-level)", "value": "broadcast"},
-            {"label": "Precise (Post-processed, cm-level)", "value": "precise"}
+            {
+              "label": "Broadcast (Real-time, meter-level)",
+              "value": "broadcast"
+            },
+            {
+              "label": "Precise (Post-processed, cm-level)",
+              "value": "precise"
+            }
           ],
           "help": "Broadcast ephemerides are available in real-time. Precise ephemerides have higher accuracy but delayed availability."
         }
@@ -45,9 +52,18 @@
           "default": "rapid",
           "path": "precise_product_type",
           "options": [
-            {"label": "Final (cm-level, ~13-17 day latency)", "value": "final"},
-            {"label": "Rapid (dm-level, ~17-41 hour latency)", "value": "rapid"},
-            {"label": "Ultra-Rapid (dm-level, predictions available)", "value": "ultra"}
+            {
+              "label": "Final (cm-level, ~13-17 day latency)",
+              "value": "final"
+            },
+            {
+              "label": "Rapid (dm-level, ~17-41 hour latency)",
+              "value": "rapid"
+            },
+            {
+              "label": "Ultra-Rapid (dm-level, predictions available)",
+              "value": "ultra"
+            }
           ],
           "help": "Final products have highest accuracy but longest delay. Ultra-rapid includes predicted orbits."
         }
@@ -100,6 +116,39 @@
             "placeholder": "E01, E02, E14 (leave empty for all)"
           },
           "help": "Comma-separated list of Galileo PRNs to filter (e.g., E01, E14). Leave empty to include all satellites."
+        }
+      ]
+    },
+    {
+      "title": "Receiver Position (for Doppler assist)",
+      "description": "Reference receiver location used to project satellite velocity onto the line of sight (predicted range rate / Doppler). Only used by SignalCorrelation when 'Ephemeris Doppler assist' is enabled.",
+      "fields": [
+        {
+          "id": "reference_latitude",
+          "label": "Latitude (deg)",
+          "type": "number",
+          "component": "input",
+          "width": 4,
+          "default": 41.5007,
+          "path": "reference_latitude"
+        },
+        {
+          "id": "reference_longitude",
+          "label": "Longitude (deg)",
+          "type": "number",
+          "component": "input",
+          "width": 4,
+          "default": 2.1136,
+          "path": "reference_longitude"
+        },
+        {
+          "id": "reference_altitude",
+          "label": "Altitude (m)",
+          "type": "number",
+          "component": "input",
+          "width": 4,
+          "default": 146.0,
+          "path": "reference_altitude"
         }
       ]
     },

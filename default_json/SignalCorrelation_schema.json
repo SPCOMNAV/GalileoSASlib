@@ -5,18 +5,23 @@
     "almanac_visible_satellites",
     "ecs_hex",
     "ecs_path",
+    "ecs_candidates",
     "sample_rate_hz",
     "snapshot_path_e1",
     "snapshot_path_e6",
     "snapshot_gst_sec",
     "gst_recs_start_s",
-    "total_uncertainty_ms"
+    "total_uncertainty_ms",
+    "predicted_range_rate_mps"
   ],
   "produces": [
     "correlation_results"
   ],
   "artifacts": {
-    "plot": {"type": "html", "auto_open": true}
+    "plot": {
+      "type": "html",
+      "auto_open": true
+    }
   },
   "execution": {},
   "has_result_callbacks": true,
@@ -223,7 +228,10 @@
           "width": 4,
           "default": "NPDI",
           "path": "pdi_method",
-          "options": ["NPDI", "Coh"],
+          "options": [
+            "NPDI",
+            "Coh"
+          ],
           "help": "NPDI: non-coherent post-detection integration (cafPdi += |cafCoh|^exp). Coh: purely coherent accumulation."
         },
         {
@@ -266,7 +274,12 @@
           "width": 6,
           "default": "quadratic-polynomial-3-points",
           "path": "interpolation_mode",
-          "options": ["none", "piecewise-linear", "quadratic-polynomial-3-points", "quadratic-polynomial-5-points"]
+          "options": [
+            "none",
+            "piecewise-linear",
+            "quadratic-polynomial-3-points",
+            "quadratic-polynomial-5-points"
+          ]
         },
         {
           "id": "ppsp_exclusion_chips",
@@ -300,6 +313,13 @@
   ],
   "result_display": {
     "type": "table",
-    "columns": ["prn", "signal", "best_doppler_hz", "peak_power", "ppsp_db", "snr_output_db"]
+    "columns": [
+      "prn",
+      "signal",
+      "best_doppler_hz",
+      "peak_power",
+      "ppsp_db",
+      "snr_output_db"
+    ]
   }
 }

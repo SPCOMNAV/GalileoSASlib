@@ -9,7 +9,9 @@
   ],
   "artifacts": {},
   "execution": {
-    "parallel_with": ["SnapshotRecording"],
+    "parallel_with": [
+      "SnapshotRecording"
+    ],
     "required_when": "globals.svid_encrypted"
   },
   "has_result_callbacks": true,
@@ -81,12 +83,24 @@
   ],
   "result_display": {
     "inputs": [
-      {"key": "output_directory", "label": "Output Directory"}
+      {
+        "key": "output_directory",
+        "label": "Output Directory"
+      }
     ],
     "outputs": [
-      {"key": "parsed_recs_files", "label": "Unitary RECS Files Generated"},
-      {"key": "recs", "label": "Aggregated Files Parsed"},
-      {"key": "bgd_parsed_files", "label": "BGD Files"}
+      {
+        "key": "parsed_recs_files",
+        "label": "Unitary RECS Files Generated"
+      },
+      {
+        "key": "recs",
+        "label": "Aggregated Files Parsed"
+      },
+      {
+        "key": "bgd_parsed_files",
+        "label": "BGD Files"
+      }
     ]
   }
 }

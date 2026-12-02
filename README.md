@@ -7,7 +7,7 @@ The implementation follows the Galileo SAS Receiver Guidelines: cryptographic ma
 
 The default time synchronization assumes a recorded snapshot where the IQ timestamp is known with sub-millisecond accuracy; for live snapshots the receiver clock is disciplined with NTP at acquisition time. For a discussion of the underlying signal model, see the Galileo SAS specification and the Galileo OSNMA Receiver Guidelines.
 
-Version: **1.0**
+Version: **1.1**
 
 Supports Python 3.10, 3.11 and 3.12. Tested on Linux and Windows.
 
@@ -66,13 +66,23 @@ Quick Run - Try it!
 Requirements
 ---
 
-All required Python libraries can be installed with `pip`:
+All required Python libraries are listed in `requirements.txt`:
 
 ```
-$ pip install numpy requests dash dash-bootstrap-components dash-mantine-components dash-diagram plotly pycryptodome
+$ python -m venv .venv
+$ source .venv/bin/activate        # Windows: .venv\Scripts\activate
+$ pip install -r requirements.txt
 ```
 
-The AES backend can be either `pycryptodome` (default) or `cryptography`. Install only one.
+Or install them directly with `pip`:
+
+```
+$ pip install numpy scipy matplotlib requests pycryptodome dash dash-bootstrap-components dash-mantine-components dash-diagram plotly kaleido Pillow SciencePlots paramiko
+```
+
+The AES backend can be either `pycryptodome` (default) or `cryptography`. Install only one. The optional extras `skyfield` (TLE-based skyplot) and `tikzplotly` (TikZ / LaTeX figure export) are only needed for those specific outputs. The per-PRN NeQuick-G ionospheric correction is optional (`pip install nequick`, used when `SatelliteAuthenticator.iono_correction = "nequick"`); without it the authenticator falls back to a scalar ionospheric model.
+
+Once installed, launch the graphical interface with `python SASgraphicInterface.py` (then open http://127.0.0.1:8050), or run a saved pipeline configuration headless with `python scripts/run_pipeline.py <config.json>`.
 
 Graphical interface
 ---
@@ -90,7 +100,7 @@ Open `http://127.0.0.1:8050` in a browser. The interface shows the 13 pipeline b
 3. Press **Start pipeline** and observe progress in the terminal panel.
 4. Inspect block outputs, correlation profiles and the E1B vs E6B comparison plot in the result panels.
 
-Pipeline configurations can be exported as JSON snapshots from the GUI for later reruns. 
+Pipeline configurations can be exported as JSON snapshots from the GUI for later reruns.
 
 Programmatic execution
 ---
@@ -109,7 +119,7 @@ apply_pipeline_config(cfg)
 Pipeline
 ===
 
-The execution order is fixed (see `SASpipeline.PIPELINE_ORDER`) consider this may change on the first phase:
+The execution order is fixed (see `SASpipeline.PIPELINE_ORDER`); it may change during the initial phase of the service:
 
 ```
 ConfigInit

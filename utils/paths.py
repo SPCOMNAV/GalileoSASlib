@@ -88,7 +88,14 @@ def console_log(tag: str, msg: str, to_ui: bool = True) -> None:
         to_ui: If True, also send to PipelineState for UI display.
     """
     formatted = f"[{tag}] {msg}"
-    print(formatted)
+    try:
+        print(formatted)
+    except UnicodeEncodeError:
+        # Windows consoles / redirected stdout often default to cp1252, which
+        # cannot encode the Unicode glyphs used in pipeline logs (→, σ, δ, Δ…).
+        # Degrade gracefully instead of crashing the module thread.
+        enc = getattr(sys.stdout, "encoding", None) or "ascii"
+        print(formatted.encode(enc, errors="replace").decode(enc, errors="replace"))
 
     if to_ui:
         try:

@@ -243,7 +243,7 @@ class Pipeline:
 
         try:
             self._save_execution_config()
-            self.executor.run_pipeline(self.order)
+            self.executor.run_pipeline(self._effective_order())
             self.state.append_log("Pipeline completed.")
         except Exception:
             self.state.append_log("Pipeline terminated due to unexpected error.")
@@ -251,6 +251,35 @@ class Pipeline:
         finally:
             self.state.set_current_module(None)
             self.state.stop()
+
+    def _effective_order(self) -> List[str]:
+        """Resolve the run order, honouring the opt-in
+        ``ConfigInit.ephemerides_before_correlation`` flag.
+
+        Default (flag false / absent) keeps the legacy order — EphemeridesManagement
+        AFTER SignalCorrelation — so existing pipelines/configs are byte-for-byte
+        unchanged. When the flag is true, EphemeridesManagement is moved just before
+        SignalCorrelation so its predicted range rate (→ Doppler) is available to
+        narrow the correlation search window.
+        """
+        order = list(self.order)
+        try:
+            from utils.io_helpers import load_config as _load_config
+            ci_cfg = _load_config(self._config_init) or {}
+        except Exception:  # noqa: BLE001
+            ci_cfg = {}
+        if not bool(ci_cfg.get("ephemerides_before_correlation", False)):
+            return order
+        eph, cor = "EphemeridesManagement", "SignalCorrelation"
+        if eph in order and cor in order and order.index(eph) > order.index(cor):
+            order.remove(eph)
+            order.insert(order.index(cor), eph)
+            console_log(
+                "Pipeline",
+                "ephemerides_before_correlation=ON → EphemeridesManagement moved "
+                "before SignalCorrelation (ephemeris Doppler assist; non-default order).",
+            )
+        return order
 
     def _save_execution_config(self) -> None:
         """Snapshot the full config to ``executions/<id>/execution.json`` and

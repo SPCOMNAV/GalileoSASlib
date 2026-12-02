@@ -5,14 +5,14 @@ Public facade for the SAS pipeline. Tells the world *which* pipeline this is —
 the names of the blocks, the order they run in — and exposes a tiny set of
 helpers the UI uses to drive a singleton :class:`Pipeline` instance.
 
-All the orchestration logic (threading, schema dispatch, paralelismo,
-required_when, validación de outputs, manejo de artifacts) lives in:
+All the orchestration logic (threading, schema dispatch, parallelism,
+required_when, output validation, artifact handling) lives in:
 
     utils.executor.Executor   — schema-driven engine
     utils.pipeline.Pipeline   — engine + thread + PipelineState wiring
 
-This file is intentionally small. If you find yourself adding lógica de
-ejecución aquí, that lógica belongs to ``utils/pipeline.py`` instead.
+This file is intentionally small. If you find yourself adding execution
+logic here, that logic belongs to ``utils/pipeline.py`` instead.
 """
 
 from __future__ import annotations
@@ -90,6 +90,10 @@ PIPELINE_ORDER: List[str] = [
     MODULE_AUTHENTICATOR,
     MODULE_PVT,
 ]
+# NOTE: the default order runs EphemeridesManagement AFTER SignalCorrelation
+# (legacy behaviour). When ConfigInit.ephemerides_before_correlation is true the
+# Pipeline moves Ephemerides before SignalCorrelation at run time so its
+# predicted range rate can narrow the Doppler search (see Pipeline._effective_order).
 
 # Kept for backwards compatibility with ui/services/pipeline.py imports.
 INDEPENDENT_MODULES: List[str] = []
@@ -138,16 +142,26 @@ def get_module_default_config(block_name: str) -> Dict[str, Any]:
 
 def load_modules() -> List[Dict[str, Any]]:
     """Build the block list the UI graph consumes. Display name comes from the
-    block's own schema (``schema.block_name``)."""
+    block's own schema (``schema.block_name``).
+
+    When a block has no persisted config yet (e.g. a fresh checkout shipped
+    without ``config_json/``), it is seeded from the schema defaults in
+    ``default_json/`` and written back to ``config_json/<block>.json`` so the
+    block opens populated with its defaults instead of empty."""
     CONFIG_JSON_DIR.mkdir(exist_ok=True)
     blocks: List[Dict[str, Any]] = []
     for block_id in PIPELINE_ORDER:
         schema = get_module_schema(block_id)
+        params = get_module_config(block_id)
+        if not params:
+            params = get_module_default_config(block_id)
+            if params:
+                save_config(block_id, params)
         blocks.append({
             "id": block_id,
             "name": schema.get("block_name") or block_id,
             "status": "READY",
-            "params": get_module_config(block_id),
+            "params": params,
             "meta": {"module": block_id},
         })
     return blocks

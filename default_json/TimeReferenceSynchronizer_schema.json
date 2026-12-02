@@ -20,11 +20,26 @@
           "default": "time.google.com",
           "path": "selected_ntp_server",
           "options": [
-            {"label": "Google (time.google.com)", "value": "time.google.com"},
-            {"label": "Cloudflare (time.cloudflare.com)", "value": "time.cloudflare.com"},
-            {"label": "Microsoft (time.windows.com)", "value": "time.windows.com"},
-            {"label": "Apple (time.apple.com)", "value": "time.apple.com"},
-            {"label": "NIST (time.nist.gov)", "value": "time.nist.gov"}
+            {
+              "label": "Google (time.google.com)",
+              "value": "time.google.com"
+            },
+            {
+              "label": "Cloudflare (time.cloudflare.com)",
+              "value": "time.cloudflare.com"
+            },
+            {
+              "label": "Microsoft (time.windows.com)",
+              "value": "time.windows.com"
+            },
+            {
+              "label": "Apple (time.apple.com)",
+              "value": "time.apple.com"
+            },
+            {
+              "label": "NIST (time.nist.gov)",
+              "value": "time.nist.gov"
+            }
           ],
           "help": "Select the NTP server to use for time synchronization. These are reliable public time servers from major providers."
         }

@@ -49,7 +49,7 @@ from utils.utils import (
 from utils.time_galileo import GalileoTime
 
 # ---------------------------------------------------------------------------
-# AES backends (pycryptodome o cryptography)
+# AES backends (pycryptodome or cryptography)
 # ---------------------------------------------------------------------------
 
 try:
@@ -72,7 +72,7 @@ DEFAULT_ECS_OUTPUT_DIR = RESULTS_DIR / "ECS"
 
 MODULE_FILE = "RECSDecryption"
 
-# Regex para validar claves TESLA (32 caracteres hex)
+# Regex to validate TESLA keys (32 hex characters)
 HEX32_RE = re.compile(r"^[0-9A-Fa-f]{32}$")
 
 # Aliases de constantes GST (legacy compatibility)
@@ -112,7 +112,7 @@ def _normalise_hex(text):
 
 
 # ---------------------------------------------------------------------------
-# Utilidades de path y archivos
+# Path and file utilities
 # ---------------------------------------------------------------------------
 
 def _resolve_path(text, base_dir):
@@ -127,17 +127,17 @@ def _resolve_path(text, base_dir):
 
 
 def _ensure_output_dir(path):
-    """Crea el directorio si no existe."""
+    """Create the directory if it does not exist."""
     Path(path).mkdir(parents=True, exist_ok=True)
 
 
 def _bytes_to_dec_string(b):
-    """Convierte bytes a string decimal separado por espacios."""
+    """Convert bytes to a space-separated decimal string."""
     return " ".join(str(x) for x in b)
 
 
 def _to_utc(dt):
-    """Convierte datetime a UTC."""
+    """Convert a datetime to UTC."""
     return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
 
 
@@ -155,7 +155,7 @@ def load_schema():
 
 
 def load_defaults():
-    """Extrae los valores default del schema (usando utils.extract_defaults_from_schema)."""
+    """Extract the default values from the schema (using utils.extract_defaults_from_schema)."""
     schema = load_schema()
     return extract_defaults_from_schema(schema)
 
@@ -180,7 +180,7 @@ def save_config(config):
 # ---------------------------------------------------------------------------
 
 def parseRecsHeader(hdr):
-    """Parsea el header de 16 bytes de un archivo RECS."""
+    """Parse the 16-byte header of a RECS file."""
     if len(hdr) != 16:
         raise ValueError("Header must be 16 bytes")
     bits = f"{int.from_bytes(hdr, 'big'):0128b}"
@@ -218,7 +218,7 @@ def parseRecsHeader(hdr):
 
 
 def _tstart_to_datetime(yy, ddd, hh, mm, dss):
-    """Convierte campos de tiempo a datetime."""
+    """Convert time fields to a datetime."""
     year = 2000 + yy
     base = datetime(year, 1, 1) + timedelta(days=ddd - 1)
     seconds = hh * 3600 + mm * 60 + (dss / 10.0)
@@ -226,7 +226,7 @@ def _tstart_to_datetime(yy, ddd, hh, mm, dss):
 
 
 def parseRecsFilename(name):
-    """Parsea el nombre de archivo RECS para extraer metadatos."""
+    """Parse a RECS file name to extract its metadata."""
     fname = Path(name).name
     pat = re.compile(
         r"^([A-Za-z0-9]{6})_(\d{12})_(\d{2})_(\d{1,3})_([01])_(\d{2})\.RCS$",
@@ -234,7 +234,7 @@ def parseRecsFilename(name):
     )
     m = pat.match(fname)
     if not m:
-        raise ValueError(f"Nombre de archivo RCS no cumple el formato esperado: {fname}")
+        raise ValueError(f"RCS file name does not follow the expected format: {fname}")
     
     provider_and_iv = m.group(1)
     tstart_str = m.group(2)
@@ -478,7 +478,17 @@ def calculateP(gst_sf_seconds, rand_flag):
 
 
 def calculateIV(tesla_key_hex, P):
-    """Calcula la clave AES derivada y el IV."""
+    """Derive the AES key (K_R) and IV for RECS decryption (AES-256-CBC).
+
+    K_R = SHA256(raw TESLA key); IV = SHA256(P)[:16].
+
+    Input is the RAW OSNMA/TESLA key (e.g. the 16-byte 128-bit key from
+    osnmalib); SHA-256 derives the 256-bit AES key K_R. Validated via the
+    16 ms zero-padding integrity oracle on dataset150626 (raw key → no
+    zero tail; SHA256 → clean 10-byte zero padding). NOTE: the GSC reference
+    CSV's "OSNMA_key" column already stores the derived 256-bit K_R, so
+    there it is used directly — do not double-hash that value.
+    """
     K_R = hashlib.sha256(bytes.fromhex(tesla_key_hex)).digest()
     IV = hashlib.sha256(P).digest()[:16]
     return K_R, IV
@@ -520,11 +530,11 @@ def decryptRECSFromFile(rcs_path, tesla_key_hex, gst_for_p, padding):
 
 
 # ---------------------------------------------------------------------------
-# Carga de claves TESLA
+# TESLA key loading
 # ---------------------------------------------------------------------------
 
 def parse_xml(xml_text):
-    """Parsea claves TESLA desde XML."""
+    """Parse TESLA keys from XML."""
     try:
         root = ET.fromstring(xml_text)
     except ET.ParseError as exc:
@@ -549,7 +559,7 @@ def parse_xml(xml_text):
 
 
 def parse_csv(csv_text):
-    """Parsea claves TESLA desde CSV."""
+    """Parse TESLA keys from CSV."""
     text = csv_text.replace("\r\n", "\n").replace("\r", "\n").strip()
     if not text:
         return {}
@@ -599,7 +609,7 @@ def parse_csv(csv_text):
 
 
 def _load_tesla_keys_from_json(path):
-    """Carga claves TESLA desde JSON."""
+    """Load TESLA keys from JSON."""
     data = load_json_file(path)
     result = {}
     
@@ -758,7 +768,7 @@ def _format_preview(text, size):
 
 
 def _ecs_to_polar_samples(hex_text, limit):
-    """Convierte ECS hex a muestras polares."""
+    """Convert the ECS hex string to polar (+/-1) samples."""
     raw = bytes.fromhex(hex_text)
     bits = list(
         (1 if bit == 0 else -1)
@@ -865,7 +875,7 @@ def _run_pipeline_legacy(
     
     defaults = load_defaults()
     
-    # Resolver path del archivo RECS - try parameter first, then explicit path, then directory
+    # Resolve the RECS file path - try parameter first, then explicit path, then directory
     recs_path_text = _coerce_string(config.get("recs_path"), "")
     recs_directory_text = _coerce_string(config.get("recs_directory"), defaults.get("recs_directory", ""))
     
@@ -1071,7 +1081,7 @@ def _run_pipeline_legacy(
             f"RECS decryption failed: key epoch {selected_epoch}, gst_sf {gst_sf}: {exc}"
         ) from exc
     
-    # Calcular claves derivadas
+    # Compute the derived keys
     aes_key_bytes, _ = calculateIV(selected_key, bytes(P_vector))
     aes_key_hex_str = aes_key_bytes.hex().upper()
     P_hex = bytes(P_vector).hex().upper()
@@ -1081,7 +1091,7 @@ def _run_pipeline_legacy(
     aes_key_dec_string = " ".join(str(x) for x in aes_key_bytes)
     iv_dec_string = " ".join(str(x) for x in bytes.fromhex(iv_hex))
     
-    # Guardar ECS si se requiere
+    # Save the ECS if requested
     # If output_dir is empty, use execution results directory
     output_dir_text = _coerce_string(config.get("output_dir"), "")
     if output_dir_text:
@@ -1113,7 +1123,7 @@ def _run_pipeline_legacy(
     
     recs_preview = _format_preview(recs_body_hex, preview_hex_chars)
     
-    # Construir resultado
+    # Build the result
     result = {
         "recs_path": str(recs_path),
         "tesla_epoch": selected_epoch,
@@ -1144,6 +1154,49 @@ def _run_pipeline_legacy(
 # PIPELINE EXECUTION (CONTRACT 1.0)
 # ---------------------------------------------------------------------------
 
+def _parse_epoch_offsets(raw):
+    """Parse the snapshot_epoch_offsets_sec config (comma-separated string or list)
+    into an ordered, de-duplicated list of int second offsets. Order is preserved
+    (most-probable-first) because SignalCorrelation tries them in sequence. Always
+    returns at least [0] so the legacy single-epoch path is the default."""
+    if raw is None:
+        return [0]
+    items = raw.split(",") if isinstance(raw, str) else list(raw)
+    out = []
+    for it in items:
+        try:
+            v = int(round(float(str(it).strip())))
+        except (TypeError, ValueError):
+            continue
+        if v not in out:
+            out.append(v)
+    return out or [0]
+
+
+def _resolve_snapshot_epoch(inputs, g):
+    """GST epoch that the snapshot title rules — the SAME source the downloader
+    uses (see Module_BGDandRECSdownloader._resolve_gst_start).
+
+    Priority:
+      1. ``globals['gst_start_time_sec']`` if > 0  → manual override (ConfigInit).
+      2. ``inputs['snapshot_gst_sec']``            → published by SnapshotRecording
+                                                     (filename timestamp + leap).
+    Returns None when neither is available (offline/manual runs then keep relying
+    on target_epoch_override or the RECS filename).
+    """
+    try:
+        gst = float((g or {}).get("gst_start_time_sec") or 0)
+    except (TypeError, ValueError):
+        gst = 0.0
+    if gst > 0:
+        return gst
+    snap = (inputs or {}).get("snapshot_gst_sec")
+    try:
+        return float(snap) if snap else None
+    except (TypeError, ValueError):
+        return None
+
+
 def run_pipeline(
     config=None,
     inputs=None,
@@ -1160,21 +1213,78 @@ def run_pipeline(
     # Prefer the parsed unitary RECS list when available; fall back to whatever
     # is still under recs_files (e.g. when the parser is bypassed).
     recs_list = inputs.get("parsed_recs_files") or inputs.get("recs_files") or []
-    raw = _run_pipeline_legacy(
-        config_overrides=config,
-        recs_enabled=bool(svid_encrypted),
-        recs_files=list(recs_list),
-        tesla_keys=inputs.get("tesla_keys"),
-    )
+
+    # The snapshot's own GST epoch (its filename timestamp + leap) is the single
+    # source of truth for which ECS second to decrypt — the SAME value the
+    # downloader uses to request the RECS. Without this, target_epoch defaulted to
+    # the *RECS filename* start (the first second of the downloaded window), which
+    # can sit tens of seconds away from the snapshot → wrong ECS → E6C correlates
+    # noise. Only inject when the user has not pinned an explicit override (the
+    # offline dataset configs set target_epoch_override by hand).
+    cfg = dict(config or {})
+
+    # Snapshot-epoch offset candidates. The SDR begins recording ~+2-3 s AFTER the
+    # nominal filename timestamp (validated against the datasets AND a live PRN14
+    # capture: the ECS only correlated at snapshot_epoch + 2 s, 12.65 dB). So the
+    # ECS for the nominal second is simply NOT inside the snapshot. We decrypt the
+    # ECS for snapshot_epoch + each configured offset and hand SignalCorrelation the
+    # whole list; it keeps whichever actually correlates. A manual
+    # target_epoch_override (offline/dataset configs) is authoritative → no offsets.
+    manual_override = _coerce_epoch(cfg.get("target_epoch_override"))
+    if manual_override is not None:
+        base_epoch = manual_override
+        offsets = [0]
+    else:
+        base_epoch = _resolve_snapshot_epoch(inputs, g)
+        offsets = _parse_epoch_offsets(cfg.get("snapshot_epoch_offsets_sec"))
+        if base_epoch is not None:
+            console_log(
+                "RECSDecryption",
+                f"target epoch ← snapshot GST {base_epoch:.1f}s + offsets {offsets}s "
+                f"(SDR records ~+2-3s late; SignalCorrelation keeps whichever correlates)",
+            )
+
+    candidates = []
+    raw = None
+    for off in offsets:
+        cfg_i = dict(cfg)
+        if base_epoch is not None:
+            cfg_i["target_epoch_override"] = base_epoch + off
+        if off != offsets[0]:
+            cfg_i["save_ecs"] = False  # only persist the primary ECS to disk
+        raw_i = _run_pipeline_legacy(
+            config_overrides=cfg_i,
+            recs_enabled=bool(svid_encrypted),
+            recs_files=list(recs_list),
+            tesla_keys=inputs.get("tesla_keys"),
+        )
+        if raw is None:
+            raw = raw_i
+        md_i = raw_i.get("metadata", {}) if isinstance(raw_i, dict) else {}
+        ecs_i = md_i.get("ecs_hex_full")
+        if ecs_i:
+            candidates.append({
+                "offset_sec": off,
+                "ecs_hex": ecs_i,
+                "gst_recs_start_s": raw_i.get("gst_recs_start_s") if isinstance(raw_i, dict) else None,
+                "ecs_path": raw_i.get("full_ecs_path") if isinstance(raw_i, dict) else None,
+            })
+
     metadata = raw.get("metadata", {}) if isinstance(raw, dict) else {}
-    ecs_hex = metadata.get("ecs_hex_full")
-    ecs_path = raw.get("full_ecs_path") if isinstance(raw, dict) else None
-    gst_recs_start_s = raw.get("gst_recs_start_s") if isinstance(raw, dict) else None
+    # Primary = first candidate (legacy ecs_hex / gst_recs_start_s consumers).
+    primary = candidates[0] if candidates else {}
+    ecs_hex = primary.get("ecs_hex") or metadata.get("ecs_hex_full")
+    ecs_path = primary.get("ecs_path") or (raw.get("full_ecs_path") if isinstance(raw, dict) else None)
+    gst_recs_start_s = (
+        primary.get("gst_recs_start_s") if primary
+        else (raw.get("gst_recs_start_s") if isinstance(raw, dict) else None)
+    )
     return {
         "outputs": {
             "ecs_hex": ecs_hex,
             "ecs_path": ecs_path,
             "gst_recs_start_s": gst_recs_start_s,
+            "ecs_candidates": candidates,
         },
         "summary": {
             "skipped": raw.get("skipped") if isinstance(raw, dict) else False,

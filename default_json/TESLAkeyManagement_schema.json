@@ -7,7 +7,9 @@
   ],
   "artifacts": {},
   "execution": {
-    "parallel_with": ["SnapshotRecording"],
+    "parallel_with": [
+      "SnapshotRecording"
+    ],
     "required_when": "globals.svid_encrypted"
   },
   "has_result_callbacks": true,
@@ -81,7 +83,11 @@
           "width": 3,
           "default": 25,
           "path": "sas_year",
-          "props": {"type": "number", "min": 20, "max": 99},
+          "props": {
+            "type": "number",
+            "min": 20,
+            "max": 99
+          },
           "help": "2-digit year (e.g., 25 for 2025)",
           "dependsOn": {
             "field": "sas_online_enabled",
@@ -96,7 +102,11 @@
           "width": 3,
           "default": 360,
           "path": "sas_day_of_year",
-          "props": {"type": "number", "min": 1, "max": 366},
+          "props": {
+            "type": "number",
+            "min": 1,
+            "max": 366
+          },
           "help": "Day of year (1-366)",
           "dependsOn": {
             "field": "sas_online_enabled",
@@ -111,7 +121,10 @@
           "width": 3,
           "default": 30,
           "path": "sas_timeout",
-          "props": {"type": "number", "min": 5},
+          "props": {
+            "type": "number",
+            "min": 5
+          },
           "help": "Request timeout in seconds",
           "dependsOn": {
             "field": "sas_online_enabled",
@@ -171,7 +184,11 @@
           "width": 6,
           "default": "json",
           "path": "export_format",
-          "options": ["json", "csv", "xml"]
+          "options": [
+            "json",
+            "csv",
+            "xml"
+          ]
         },
         {
           "id": "output_directory",
@@ -213,6 +230,9 @@
   ],
   "result_display": {
     "type": "table",
-    "columns": ["epoch", "osnma_key"]
+    "columns": [
+      "epoch",
+      "osnma_key"
+    ]
   }
 }

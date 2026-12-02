@@ -4,16 +4,20 @@
   "consumes": [
     "parsed_recs_files",
     "recs_files",
-    "tesla_keys"
+    "tesla_keys",
+    "snapshot_gst_sec"
   ],
   "produces": [
     "ecs_hex",
     "ecs_path",
-    "gst_recs_start_s"
+    "gst_recs_start_s",
+    "ecs_candidates"
   ],
   "artifacts": {},
   "execution": {
-    "parallel_with": ["SnapshotRecording"],
+    "parallel_with": [
+      "SnapshotRecording"
+    ],
     "required_when": "globals.svid_encrypted"
   },
   "has_result_callbacks": true,
@@ -40,7 +44,11 @@
           "component": "input",
           "width": 4,
           "default": null,
-          "props": {"type": "number", "min": 0, "step": 1},
+          "props": {
+            "type": "number",
+            "min": 0,
+            "step": 1
+          },
           "optional": true
         },
         {
@@ -58,7 +66,11 @@
           "component": "input",
           "width": 3,
           "default": null,
-          "props": {"type": "number", "min": 0, "step": 1},
+          "props": {
+            "type": "number",
+            "min": 0,
+            "step": 1
+          },
           "optional": true
         },
         {
@@ -68,7 +80,11 @@
           "component": "input",
           "width": 3,
           "default": 600.0,
-          "props": {"type": "number", "min": 0, "step": 1}
+          "props": {
+            "type": "number",
+            "min": 0,
+            "step": 1
+          }
         },
         {
           "id": "window_after_sec",
@@ -77,7 +93,11 @@
           "component": "input",
           "width": 3,
           "default": 600.0,
-          "props": {"type": "number", "min": 0, "step": 1}
+          "props": {
+            "type": "number",
+            "min": 0,
+            "step": 1
+          }
         },
         {
           "id": "use_next_key_if_needed",
@@ -86,6 +106,16 @@
           "component": "switch",
           "width": 3,
           "default": true
+        },
+        {
+          "id": "snapshot_epoch_offsets_sec",
+          "label": "Snapshot-epoch offsets (s)",
+          "type": "string",
+          "component": "input",
+          "width": 6,
+          "default": "0",
+          "help": "Live only (ignored when Target epoch override is set). The SDR records ~+2-3 s AFTER the nominal filename timestamp, so the ECS for the nominal second is not in the snapshot. Comma-separated GST offsets to try (e.g. \"2,3,0,1\"): the ECS is decrypted for snapshot_epoch + each offset and SignalCorrelation keeps whichever actually correlates. Offsets are tried in order, so list the most probable first. \"0\" reproduces the legacy single-epoch behaviour.",
+          "optional": true
         }
       ]
     },
@@ -126,7 +156,11 @@
           "component": "input",
           "width": 4,
           "default": 40,
-          "props": {"type": "number", "min": 8, "step": 2}
+          "props": {
+            "type": "number",
+            "min": 8,
+            "step": 2
+          }
         },
         {
           "id": "preview_polar_samples",
@@ -135,7 +169,11 @@
           "component": "input",
           "width": 4,
           "default": 32,
-          "props": {"type": "number", "min": 8, "step": 2}
+          "props": {
+            "type": "number",
+            "min": 8,
+            "step": 2
+          }
         }
       ]
     }
@@ -156,21 +194,61 @@
   ],
   "result_display": {
     "inputs": [
-      {"key": "error", "label": "Error"},
-      {"key": "error_message", "label": "Error Message"},
-      {"key": "skipped", "label": "Skipped"},
-      {"key": "reason", "label": "Skip Reason"},
-      {"key": "recs_path", "label": "RECS File"},
-      {"key": "target_epoch", "label": "Target Epoch"},
-      {"key": "available_keys", "label": "Available Keys"}
+      {
+        "key": "error",
+        "label": "Error"
+      },
+      {
+        "key": "error_message",
+        "label": "Error Message"
+      },
+      {
+        "key": "skipped",
+        "label": "Skipped"
+      },
+      {
+        "key": "reason",
+        "label": "Skip Reason"
+      },
+      {
+        "key": "recs_path",
+        "label": "RECS File"
+      },
+      {
+        "key": "target_epoch",
+        "label": "Target Epoch"
+      },
+      {
+        "key": "available_keys",
+        "label": "Available Keys"
+      }
     ],
     "outputs": [
-      {"key": "osnma_key_hex", "label": "OSNMA Key (Hex)"},
-      {"key": "tesla_epoch", "label": "TESLA Epoch"},
-      {"key": "aes_key_dec", "label": "AES Key (Dec)"},
-      {"key": "P_dec", "label": "P (Dec)"},
-      {"key": "iv_hex", "label": "IV (Hex)"},
-      {"key": "ecs_hex_preview", "label": "ECS (Hex)", "truncate": 40}
+      {
+        "key": "osnma_key_hex",
+        "label": "OSNMA Key (Hex)"
+      },
+      {
+        "key": "tesla_epoch",
+        "label": "TESLA Epoch"
+      },
+      {
+        "key": "aes_key_dec",
+        "label": "AES Key (Dec)"
+      },
+      {
+        "key": "P_dec",
+        "label": "P (Dec)"
+      },
+      {
+        "key": "iv_hex",
+        "label": "IV (Hex)"
+      },
+      {
+        "key": "ecs_hex_preview",
+        "label": "ECS (Hex)",
+        "truncate": 40
+      }
     ]
   }
 }

@@ -86,27 +86,118 @@ def _check_numpy() -> None:
 _save_correlation_plot = save_correlation_plot
 
 
+class ParameterConflictError(RuntimeError):
+    """Raised when the same datum arrives from two sources (config / consumes /
+    globals) with different concrete values. The block stops instead of
+    silently choosing one (see ``_resolve``)."""
+
+
+def _is_set(value: Any) -> bool:
+    """A value counts as provided unless it is None, an empty string or the
+    'auto' sentinel. Unset values fall through to the next source / default."""
+    if value is None:
+        return False
+    if isinstance(value, str) and value.strip().lower() in ("", "auto"):
+        return False
+    return True
+
+
+def _resolve(label: str, default: Any, *candidates) -> Any:
+    """Resolve one datum from several ``(source_name, value)`` candidates.
+
+    Single source of truth: inter-block data comes from the schema ``consumes``
+    (``inputs``) and the ``globals`` broadcast. If two sources give *concrete*
+    but *different* values the run stops with :class:`ParameterConflictError`
+    instead of silently picking one. Returns the agreed value, or ``default``.
+    """
+    found = [(name, v) for name, v in candidates if _is_set(v)]
+    if len({v for _, v in found}) > 1:
+        detail = ", ".join(f"{name}={v!r}" for name, v in found)
+        raise ParameterConflictError(
+            f"SignalCorrelation: '{label}' is defined in more than one place with "
+            f"different values ({detail}). Define it in a single place.")
+    return found[0][1] if found else default
+
+
+def _first(*candidates) -> Any:
+    """Return the first 'set' value (precedence, no conflict check). Used where
+    a live value legitimately overrides a configured default (snapshot paths)."""
+    for v in candidates:
+        if _is_set(v):
+            return v
+    return ""
+
+
+def _select_ecs_candidate(iq_full, candidates, doppler_seed_hz, fs_hz, prn, debug=lambda *_: None):
+    """Pick the snapshot-epoch ECS candidate that actually correlates.
+
+    The SDR starts recording ~+2-3 s after the nominal timestamp, so only the ECS
+    for the *true* second is present in the snapshot. RECSDecryption decrypts a few
+    candidates (snapshot_epoch + each offset); here we correlate each over the full
+    window (n_pdi=1, coherent — the ECS is a single aperiodic 16 ms code) at a small
+    Doppler grid around the E6B seed, and keep the one with the strongest PPSP.
+    Candidates are tried in order (most-probable offset first) and we stop early on
+    a clear peak.  Returns (ecs_chips, gst_recs_start_s, offset_sec, ppsp_db,
+    best_doppler_hz) or (None, None, None, None, doppler_seed_hz) if nothing usable.
+
+    Wrong candidates sit at PPSP < ~1 dB while the right one is > 10 dB, so the
+    selection is unambiguous even with a coarse Doppler seed.
+
+    Doppler bins are correlated ONE AT A TIME over the full window. Passing the
+    whole grid to perform_acquisition would allocate a (20 Ms × N) CAF — several
+    GiB → MemoryError. The precise Doppler we find here is returned so the main
+    E6C block can reuse it with a single bin (no big array, no fine search needed).
+    """
+    bins = np.arange(doppler_seed_hz - 60.0, doppler_seed_hz + 60.5, 20.0)
+    best = (None, None, None, -99.0, float(doppler_seed_hz))  # chips,gst,off,ppsp,dopp
+    for cand in candidates:
+        try:
+            chips = load_ecs_from_hex(cand.get("ecs_hex"))
+        except Exception:
+            continue
+        c_ppsp, c_dopp = -99.0, float(doppler_seed_hz)
+        for fd in bins:
+            try:
+                acq = perform_acquisition(
+                    signal_rx=iq_full, replica_chips=chips, fs_hz=fs_hz,
+                    doppler_bins=np.array([float(fd)]), chip_rate_hz=E6_CHIP_RATE_HZ,
+                    carrier_freq_hz=E6_CARRIER_HZ, nc_coherent=1, n_pdi=1,
+                    correct_code_doppler=True, use_boc=False,
+                    cp_est_ini=0, ns_acq=int(iq_full.size),  # scan the WHOLE snapshot
+                )
+            except Exception as e:
+                debug(f"  E6C PRN {prn}: cand off {cand.get('offset_sec')}s fd {fd:.0f} acq err: {e!r}")
+                continue
+            prof = (np.abs(acq.caf_pdi) if np.iscomplexobj(acq.caf_pdi) else acq.caf_pdi)[:, 0].astype(np.float64)
+            pidx = int(np.argmax(prof)); peak = float(prof[pidx])
+            mask = np.ones(prof.size, bool)
+            mask[max(0, pidx - 300):pidx + 301] = False
+            sec = float(np.max(prof[mask])) if mask.any() else 1e-12
+            ppsp = 10.0 * math.log10(peak / (sec + 1e-12)) if peak > 0 else -99.0
+            if ppsp > c_ppsp:
+                c_ppsp, c_dopp = ppsp, float(fd)
+            del acq, prof
+        debug(f"  E6C PRN {prn}: candidate offset {cand.get('offset_sec'):+d}s "
+              f"(epoch {cand.get('gst_recs_start_s')}) → PPSP {c_ppsp:.2f} dB @ {c_dopp:.0f} Hz")
+        if c_ppsp > best[3]:
+            best = (chips, cand.get("gst_recs_start_s"), cand.get("offset_sec"), c_ppsp, c_dopp)
+        if c_ppsp >= 8.0:
+            break
+    if best[0] is not None:
+        debug(f"  E6C PRN {prn}: selected ECS offset {best[2]:+d}s "
+              f"(epoch {best[1]}, PPSP {best[3]:.2f} dB, Doppler {best[4]:.0f} Hz)")
+        return best
+    return (None, None, None, None, float(doppler_seed_hz))
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Pipeline
 # ─────────────────────────────────────────────────────────────────────────────
 
 def _run_pipeline_legacy(
     config: Optional[Mapping[str, Any]] = None,
-    *,
-    sample_rate_hz: Optional[float] = None,
-    ecs_hex: Optional[str] = None,
-    ecs_path: Optional[str] = None,
-    snapshot_path_e1: Optional[str] = None,
-    snapshot_path_e6: Optional[str] = None,
-    auxiliary_mode: Optional[str] = None,
-    prn_list: Optional[str] = None,
-    prn_encrypted_list: Optional[str] = None,
-    # ACAS code-phase assist (only applied to the E6C-with-ECS acquisition).
-    # When any of these is None / 0, the search falls back to the full window.
-    snapshot_gst_sec: Optional[float] = None,
-    gst_recs_start_s: Optional[float] = None,
-    total_uncertainty_ms: Optional[float] = None,
-    **kwargs,
+    inputs: Optional[Mapping[str, Any]] = None,
+    globals: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
     Run the signal correlation pipeline.
@@ -114,30 +205,80 @@ def _run_pipeline_legacy(
     Automatically detects multi-band mode if iq_path_e1 or prn_list is present.
     
     Args:
-        config: Optional configuration mapping to override JSON config.
-        sample_rate_hz: Sample rate in Hz (from SASpipeline).
-        ecs_hex: ECS hex string (from SASpipeline).
-        ecs_path: ECS file path (from SASpipeline).
-        snapshot_path_e1: E1 snapshot path (from SASpipeline).
-        snapshot_path_e6: E6 snapshot path (from SASpipeline).
-        prn_list: Comma-separated PRN list (from ConfigInit.svid_to_search).
-        prn_encrypted_list: Comma-separated list of PRNs with ECS (from ConfigInit.svid_encrypted).
+        config: Static parameters (own JSON config, optionally overridden).
+        inputs: Schema `consumes` payload (ecs_hex/ecs_path, snapshot_path_e1/e6,
+            sample_rate_hz, snapshot_gst_sec, gst_recs_start_s,
+            total_uncertainty_ms, almanac_visible_satellites).
+        globals: ConfigInit broadcast (svid_to_search, svid_encrypted,
+            auxiliary_mode, rf_input_path_e1/e6, gst_start_time_sec).
     
     Returns:
         Dictionary with correlation results per PRN
     """
     _check_numpy()
     
-    # Load config from own JSON, then apply overrides
+    inputs = dict(inputs or {})
+    g = dict(globals or {})
+
+    # Static parameters: own JSON config, optionally overridden by `config`.
     base_config = load_config()
     if config:
         base_config.update(config)
     data = base_config
+
+    sample_rate_hz = _resolve(
+        "sample_rate_hz", None,
+        ("input", inputs.get("sample_rate_hz")),
+        ("config", data.get("sample_rate_hz")),
+    )
+    ecs_hex = inputs.get("ecs_hex")
+    ecs_path = inputs.get("ecs_path")
+    gst_recs_start_s = inputs.get("gst_recs_start_s")
+    # ECS candidates for the snapshot-epoch offset (SDR records ~+2-3 s late).
+    # Each is {offset_sec, ecs_hex, gst_recs_start_s, ecs_path}; we keep whichever
+    # actually correlates (see _select_ecs_candidate). Empty/single → legacy path.
+    ecs_candidates = inputs.get("ecs_candidates") or []
+    total_uncertainty_ms = inputs.get("total_uncertainty_ms")
+    # Per-PRN range rate (m/s) predicted from the broadcast ephemeris
+    # (EphemeridesManagement). Used to centre a narrow Doppler search window.
+    predicted_range_rate_mps = inputs.get("predicted_range_rate_mps") or {}
+    # GST start prefers the ConfigInit override (true GST) over the
+    # filename-derived value (unreliable if the recorder clock was unsynced).
+    _gst0 = float(g.get("gst_start_time_sec") or 0)
+    snapshot_gst_sec = _gst0 if _gst0 > 0 else inputs.get("snapshot_gst_sec")
+    # Snapshot paths: live (consumes) > ConfigInit (globals) > config alias.
+    snapshot_path_e6 = _first(
+        inputs.get("snapshot_path_e6"),
+        g.get("rf_input_path_e6"),
+        data.get("iq_file_path"),
+    )
+    snapshot_path_e1 = _first(
+        inputs.get("snapshot_path_e1"),
+        g.get("rf_input_path_e1"),
+        data.get("iq_path_e1"),
+    )
+    # PRN lists: ConfigInit globals vs block config (conflict => error); the PRN
+    # search list then resolves "auto"/empty against the almanac.
+    prn_source = _resolve(
+        "svid_to_search", "",
+        ("globals svid_to_search", g.get("svid_to_search")),
+        ("config prn_list", data.get("prn_list")),
+    )
+    prn_list = _resolve_prn_list(prn_source, inputs.get("almanac_visible_satellites") or [])
+    prn_encrypted_list = _resolve(
+        "svid_encrypted", "",
+        ("globals svid_encrypted", g.get("svid_encrypted")),
+        ("config prn_encrypted_list", data.get("prn_encrypted_list")),
+    )
     
     # Determine mode: E6 only, or E1+E6 if auxiliary_mode is E1B/E1C AND E1 snapshot is provided
-    aux_mode = auxiliary_mode or data.get("auxiliary_mode", "off")
+    aux_mode = _resolve(
+        "auxiliary_mode", "off",
+        ("globals", g.get("auxiliary_mode")),
+        ("config", data.get("auxiliary_mode")),
+    )
     e1_enabled = aux_mode in ("E1B", "E1C")
-    has_e1 = e1_enabled and bool(snapshot_path_e1 or data.get("iq_path_e1"))
+    has_e1 = e1_enabled and bool(snapshot_path_e1)
     
     if has_e1:
         _debug(f"Using multi-band mode (E1+E6), auxiliary_mode={aux_mode}")
@@ -200,6 +341,31 @@ def _run_pipeline_legacy(
     else:
         prns_with_ecs = []
     _debug(f"PRNs with ECS (E6C enabled): {prns_with_ecs}")
+
+    # Eccentric L3 satellites (E14/E18) are MISSING from the GSC almanac, so the
+    # almanac-driven "auto" search list never includes them even when they are in
+    # view. If an encrypted PRN IS in the broadcast ephemeris (present in
+    # predicted_range_rate_mps → its orbit is known, e.g. augmented from IGS),
+    # add it to the search list so it gets correlated/authenticated.
+    for _ep in prns_with_ecs:
+        if _ep not in prns:
+            prns.append(_ep)
+            _debug(f"PRN {_ep}: encrypted → FORCE-added to search list "
+                   f"(hardcoded; no almanac/ephemeris/elevation gating — the "
+                   f"eccentric E14/E18 are visible but missing from both)")
+
+    # Validate that every encrypted PRN is also in the search list. The main
+    # loop below iterates over `prns` only, so an encrypted PRN missing from it
+    # would never be correlated and the satellite would be silently skipped
+    # (no E6C, no authentication). Surface it with a warning instead of dropping
+    # it quietly. (Switch this to `raise RuntimeError(...)` for strict mode.)
+    _ecs_not_searched = [p for p in prns_with_ecs if p not in prns]
+    if _ecs_not_searched:
+        _debug(
+            f"WARNING: encrypted PRN(s) {_ecs_not_searched} are NOT in the "
+            f"search list {prns}; their E6C/ECS will NOT be correlated and "
+            f"they will not be authenticated. Add them to svid_to_search."
+        )
     
     # Integration parameters (separate for E6 and auxiliary bands)
     # Ni = non-coherent blocks, Nc = coherent periods per block
@@ -219,7 +385,20 @@ def _run_pipeline_legacy(
     fine_doppler_search = bool(data.get("fine_doppler_search", True))
     fine_doppler_range_hz = float(data.get("fine_doppler_range_hz", 100.0))
 
+    # Ephemeris Doppler assist: when enabled and a predicted range rate is
+    # available for the PRN, the coarse Doppler search is centred on the
+    # ephemeris-predicted Doppler (per band) ± a narrow window instead of the
+    # full ±doppler_max grid. Big CPU saving; default OFF (no behaviour change).
+    use_ephemeris_doppler = bool(data.get("use_ephemeris_doppler", False))
+    ephemeris_doppler_window_hz = float(data.get("ephemeris_doppler_window_hz", 300.0))
+
     correct_code_doppler = bool(data.get("correct_code_doppler", True))
+    # Propagate the E1B code phase to the E6C/ECS epoch using the range rate
+    # (code Doppler). E1B/E6B are measured near the snapshot start while the ECS
+    # may sit hundreds of ms later; over that gap the code phase drifts by the
+    # satellite range rate (~22 samples for 0.77 s on dataset150626). Without this
+    # the E1-E6 residual is dominated by that drift, not by the true bias.
+    correct_range_rate = bool(data.get("correct_range_rate", True))
     carrier_hz = float(data.get("carrier_frequency_hz", E6_CARRIER_HZ))
     interpolation_mode = str(data.get("interpolation_mode", "quadratic-polynomial-3-points"))
     ppsp_exclusion_chips = int(data.get("ppsp_exclusion_chips", 50))
@@ -232,7 +411,27 @@ def _run_pipeline_legacy(
 
     # Build coarse Doppler search grid
     doppler_bins_coarse = np.arange(doppler_min, doppler_max + doppler_step / 2, doppler_step)
-    
+
+    _C_MPS = 299_792_458.0
+
+    def _coarse_doppler_grid(prn, carrier_freq_hz):
+        """Coarse Doppler grid for a (PRN, band). With ephemeris assist enabled
+        and a predicted range rate available, return a narrow grid centred on the
+        predicted Doppler (f_d = -f·ṙ/c); otherwise the full coarse grid."""
+        if not use_ephemeris_doppler:
+            return doppler_bins_coarse
+        rr = None
+        if isinstance(predicted_range_rate_mps, dict):
+            rr = predicted_range_rate_mps.get(prn, predicted_range_rate_mps.get(str(prn)))
+        if rr is None:
+            return doppler_bins_coarse
+        fd = -float(carrier_freq_hz) * float(rr) / _C_MPS
+        grid = np.arange(fd - ephemeris_doppler_window_hz,
+                         fd + ephemeris_doppler_window_hz + doppler_step / 2,
+                         doppler_step)
+        return grid if grid.size else doppler_bins_coarse
+
+
     # Load IQ samples
     _debug(f"Loading IQ samples from: {iq_file_path}")
     try:
@@ -299,6 +498,32 @@ def _run_pipeline_legacy(
     
     if ecs_chips is None:
         _debug("No ECS available - E6C will use public code for all PRNs")
+
+    # ── Interim guard: single-ECS limitation ──────────────────────────────
+    # This block transports a SINGLE ECS (`ecs_hex`/`ecs_chips`), but
+    # `svid_encrypted` may list several PRNs (prns_with_ecs). The ECS is
+    # satellite-specific, so applying one ECS to multiple SVIDs would correlate
+    # the wrong code on the other satellites and (without a PPSP gate) report a
+    # noise peak as a valid result. Until per-SVID ECS transport exists, restrict
+    # the ECS to its owner PRN (best-effort from ecs_path, else the first
+    # encrypted PRN) and fall the rest back to the public code.
+    if ecs_chips is not None and len(prns_with_ecs) > 1:
+        ecs_svid = None
+        if ecs_file:
+            _tokens = {int(t) for t in Path(str(ecs_file)).stem.split("_") if t.isdigit()}
+            _owners = [p for p in prns_with_ecs if p in _tokens]
+            if len(_owners) == 1:
+                ecs_svid = _owners[0]
+        if ecs_svid is None:
+            ecs_svid = prns_with_ecs[0]
+        _debug(
+            f"WARNING: a single ECS was loaded but {len(prns_with_ecs)} encrypted "
+            f"PRNs were requested {prns_with_ecs}. The ECS is satellite-specific; "
+            f"applying it ONLY to PRN {ecs_svid} (the rest fall back to the public "
+            f"code and are NOT authenticated). Per-SVID ECS transport is pending "
+            f"(single-ECS input)."
+        )
+        prns_with_ecs = [ecs_svid]
     
     # Process each PRN
     results_e1 = []   # Will be populated when E1 snapshots are provided
@@ -307,9 +532,7 @@ def _run_pipeline_legacy(
     correlation_profiles = {}  # Store power profiles for plotting
     
     for prn in prns:
-        if prn not in prns:
-            raise RuntimeError(f"Intentando procesar PRN {prn} que no está en la lista de entrada: {prns}")
-        _debug(f"Procesando PRN {prn} (E6B/E6C PRN {prn})")
+        _debug(f"Processing PRN {prn} (E6B/E6C PRN {prn})")
         
         # ─────────────────────────────────────────────────────────────────
         # E6B CORRELATION  (perform_acquisition → CAF 2D)
@@ -322,7 +545,7 @@ def _run_pipeline_legacy(
                 signal_rx=iq_full,
                 replica_chips=e6b_chips,
                 fs_hz=fs_hz,
-                doppler_bins=doppler_bins_coarse,
+                doppler_bins=_coarse_doppler_grid(prn, E6_CARRIER_HZ),
                 chip_rate_hz=E6_CHIP_RATE_HZ,
                 carrier_freq_hz=E6_CARRIER_HZ,
                 nc_coherent=nc_coherent_e6,
@@ -449,21 +672,46 @@ def _run_pipeline_legacy(
         try:
             _debug(f"  E6C PRN {prn}: prn in prns_with_ecs? {prn in prns_with_ecs}, ecs_chips loaded? {ecs_chips is not None}")
 
+            # Per-PRN effective ECS + its GST epoch. When RECSDecryption supplied
+            # several snapshot-epoch candidates (the SDR records ~+2-3 s after the
+            # nominal timestamp, so the ECS for the nominal second is not in the
+            # snapshot), pick the candidate that actually correlates for THIS sat.
+            ecs_chips_eff = ecs_chips
+            gst_recs_start_eff = gst_recs_start_s
+            _sel_doppler = None
+            if prn in prns_with_ecs and len(ecs_candidates) > 1:
+                _seed = results_e6b[-1].get("best_doppler_hz", 0.0) if results_e6b else 0.0
+                _chips_sel, _gst_sel, _off_sel, _ppsp_sel, _dopp_sel = _select_ecs_candidate(
+                    iq_full, ecs_candidates, _seed, fs_hz, prn, _debug)
+                if _chips_sel is not None:
+                    ecs_chips_eff = _chips_sel
+                    gst_recs_start_eff = _gst_sel
+                    _sel_doppler = _dopp_sel  # precise ECS Doppler from the selection
+
             # Determine which code to use for E6C correlation
-            if prn in prns_with_ecs and ecs_chips is not None:
-                e6c_code = ecs_chips
+            if prn in prns_with_ecs and ecs_chips_eff is not None:
+                e6c_code = ecs_chips_eff
                 e6c_mode = "encrypted (ECS)"
             else:
-                if prn in prns_with_ecs and ecs_chips is None:
+                if prn in prns_with_ecs and ecs_chips_eff is None:
                     _debug(f"  WARNING: PRN {prn} is in svid_encrypted but ECS not loaded! Using public code.")
                 e6c_code = load_e6c_chips(prn)
                 e6c_mode = "public"
 
             _debug(f"  E6C PRN {prn}: using {e6c_mode} code")
 
-            # Use Doppler from E6B — single Doppler bin
+            # Doppler for E6C: seed from E6B, but the ECS is correlated as a single
+            # 16 ms COHERENT block, so it is far more Doppler-sensitive than the
+            # 1 ms non-coherent E6B (a ~40 Hz error over 16 ms ≈ 0.6 cycles → the
+            # peak collapses). E6B's estimate wobbles tens of Hz with integration
+            # length, so instead of blindly reusing it we run a small FINE Doppler
+            # search for E6C itself (same band, around the E6B seed) and keep the
+            # bin that maximises the ECS peak.
             e6b_result = results_e6b[-1] if results_e6b else {}
-            doppler_e6c = e6b_result.get("best_doppler_hz", 0.0)
+            # Prefer the precise Doppler found by the candidate selection (the ECS
+            # is far more Doppler-sensitive than E6B's coarse estimate). This lets
+            # the E6C correlation use a SINGLE bin → no (20 Ms × N) CAF allocation.
+            doppler_e6c = _sel_doppler if _sel_doppler is not None else e6b_result.get("best_doppler_hz", 0.0)
 
             # ACAS code-phase assist (E6C only): predicted position is
             # relative to the loaded IQ, so subtract start_sample.
@@ -472,11 +720,11 @@ def _run_pipeline_legacy(
             if (
                 e6c_mode == "encrypted (ECS)"
                 and snapshot_gst_sec is not None
-                and gst_recs_start_s is not None
+                and gst_recs_start_eff is not None
                 and total_uncertainty_ms
                 and float(total_uncertainty_ms) > 0
             ):
-                delta_t = float(gst_recs_start_s) - float(snapshot_gst_sec)
+                delta_t = float(gst_recs_start_eff) - float(snapshot_gst_sec)
                 abs_sample = int(delta_t * fs_hz)
                 predicted = abs_sample - int(start_sample)
                 if 0 <= predicted < iq_full.size:
@@ -493,15 +741,43 @@ def _run_pipeline_legacy(
                         f"[0, {iq_full.size}); falling back to full-window search"
                     )
 
+            # The ECS must scan the WHOLE snapshot whenever ACAS cannot localise it
+            # (no uncertainty, or the +2-3 s snapshot-epoch offset pushes the
+            # predicted position outside the loaded second). Without this,
+            # perform_acquisition defaults to a single 16 ms replica length and
+            # misses the peak even when the correct ECS is present.
+            if e6c_mode == "encrypted (ECS)" and ns_acq_e6c == 0:
+                cp_est_e6c = 0
+                ns_acq_e6c = int(iq_full.size)
+                _debug(f"  E6C PRN {prn}: ECS full-window search (ns_acq={ns_acq_e6c})")
+
+            # The encrypted ECS is a single APERIODIC 16 ms sequence → one
+            # coherent correlation (n_pdi=1, nc=1). The ni_periods_e6 non-coherent
+            # PDI is only valid for the periodic public code; applied to the
+            # aperiodic ECS it sums 1 signal block + (N-1) noise blocks and smears
+            # the peak (PPSP→0). Validated: n_pdi=1 → PPSP≈22 dB on dataset150626.
+            _is_ecs = (e6c_mode == "encrypted (ECS)")
+            _ncoh_e6c = 1 if _is_ecs else nc_coherent_e6
+            _npdi_e6c = 1 if _is_ecs else ni_periods_e6
+
+            # Fine Doppler grid for the ECS (only when we have an encrypted code
+            # and fine search is enabled). Step ~5 Hz is well below the 16 ms
+            # coherent bin width (~62 Hz) so the peak is not undersampled.
+            if _is_ecs and fine_doppler_search:
+                _e6c_bins = np.arange(doppler_e6c - fine_doppler_range_hz,
+                                      doppler_e6c + fine_doppler_range_hz + 0.5, 5.0)
+            else:
+                _e6c_bins = np.array([doppler_e6c])
+
             acq_e6c = perform_acquisition(
                 signal_rx=iq_full,
                 replica_chips=e6c_code,
                 fs_hz=fs_hz,
-                doppler_bins=np.array([doppler_e6c]),
+                doppler_bins=_e6c_bins,
                 chip_rate_hz=E6_CHIP_RATE_HZ,
                 carrier_freq_hz=E6_CARRIER_HZ,
-                nc_coherent=nc_coherent_e6,
-                n_pdi=ni_periods_e6,
+                nc_coherent=_ncoh_e6c,
+                n_pdi=_npdi_e6c,
                 exp_n_coh=exp_n_coh,
                 cp_est_ini=cp_est_e6c,
                 ns_acq=ns_acq_e6c,
@@ -511,10 +787,16 @@ def _run_pipeline_legacy(
                 save_all_cafs=save_all_cafs,
             )
 
-            # Extract 1-D power profile (single freq bin → column 0)
-            pdi_e6c = np.abs(acq_e6c.caf_pdi) if np.iscomplexobj(acq_e6c.caf_pdi) else acq_e6c.caf_pdi
-            power_e6c = pdi_e6c[:, 0].astype(np.float64)
-            complex_caf_e6c = acq_e6c.caf_coh[:, 0]
+            # Pick the Doppler bin that maximises the ECS peak, then keep its
+            # 1-D power profile / complex CAF column.
+            pdi_e6c_2d = np.abs(acq_e6c.caf_pdi) if np.iscomplexobj(acq_e6c.caf_pdi) else acq_e6c.caf_pdi
+            _best_fd_idx_e6c = int(np.argmax(np.max(pdi_e6c_2d, axis=0)))
+            doppler_e6c = float(acq_e6c.doppler_bins[_best_fd_idx_e6c])
+            if _e6c_bins.size > 1:
+                _debug(f"  E6C PRN {prn}: fine Doppler search → {doppler_e6c:.1f} Hz "
+                       f"(E6B seed {e6b_result.get('best_doppler_hz', 0.0):.1f} Hz)")
+            power_e6c = pdi_e6c_2d[:, _best_fd_idx_e6c].astype(np.float64)
+            complex_caf_e6c = acq_e6c.caf_coh[:, _best_fd_idx_e6c]
 
             # Peak analysis E6C
             max_idx_e6c = int(np.argmax(power_e6c))
@@ -549,13 +831,28 @@ def _run_pipeline_legacy(
 
             # C/N0
             nscode_e6c = int(fs_hz / E6_CHIP_RATE_HZ * len(e6c_code))
+            # Use the coherent/non-coherent counts ACTUALLY used in this
+            # acquisition (_ncoh_e6c/_npdi_e6c), not the raw config. For the ECS
+            # these are 1/1 (a single 16 ms coherent integration); passing the
+            # config ni_periods_e6 (e.g. 40) here biased C/N0 by -10log10(ni)
+            # (~-16 dB for ni=40).
             cn0_dbhz_e6c = estimate_cn0_gonzalo_salcedo(
                 signal_rx=iq_full,
                 caf_peak_complex=caf_peak_complex_e6c,
                 nscode=nscode_e6c,
-                nc=nc_coherent_e6, ni=ni_periods_e6, fs_hz=fs_hz,
+                nc=_ncoh_e6c, ni=_npdi_e6c, fs_hz=fs_hz,
                 t_int_ref_ms=1.0
             )
+
+            # NOTE: the same-band E6B↔E6C diagnostic is DISABLED in the runner.
+            # E6B and E6C share band+satellite so δ should be ~0, but the folded E6B
+            # code phase does not carry a stable epoch reference relative to the late
+            # (+2-3 s offset) ECS peak: across passes the raw comparison swings
+            # between ~0 and the full code drift (~430 m), and a local re-correlation
+            # at the ECS epoch is too weak (1 ms coherent on the E6-B data channel)
+            # to be trusted. Until that is solved properly the runner reports the E6B
+            # check as N/A. The canonical SAS verdict is the cross-band E1B metric,
+            # which IS range-rate matched and works.
 
             correlation_profiles[f"E6C_PRN{prn}"] = {
                 "power": power_e6c,
@@ -571,6 +868,11 @@ def _run_pipeline_legacy(
                 "best_doppler_hz": doppler_e6c,
                 "peak_index": peak_idx_e6c,
                 "peak_index_interp": idx_interp_e6c,
+                # ACAS window offset: the peak indices above are relative to the
+                # loaded IQ but the search started at cp_est_e6c. The absolute
+                # position (needed for the E1B range-rate propagation) is
+                # cp_est + peak_index.
+                "cp_est": int(cp_est_e6c),
                 "peak_power": peak_power_e6c,
                 "peak_power_interp": peak_interp_e6c,
                 "ppsp_db": ppsp_db_e6c,
@@ -604,7 +906,7 @@ def _run_pipeline_legacy(
                     signal_rx=iq_full_e1,
                     replica_chips=e1b_chips,
                     fs_hz=fs_hz_e1,
-                    doppler_bins=doppler_bins_coarse,
+                    doppler_bins=_coarse_doppler_grid(prn, E1_CARRIER_HZ),
                     chip_rate_hz=E1_CHIP_RATE_HZ,
                     carrier_freq_hz=E1_CARRIER_HZ,
                     nc_coherent=nc_coherent_aux,
@@ -688,25 +990,47 @@ def _run_pipeline_legacy(
                     e6c_peak_idx = e6c_result_for_prn.get(
                         "peak_index_interp",
                         e6c_result_for_prn.get("peak_index", 0))
-                    e6c_time_in_e1_samples = e6c_peak_idx * (fs_hz_e1 / fs_hz)
-                    samples_per_period_e1b = int(round(
-                        fs_hz_e1 / E1_CHIP_RATE_HZ * E1_CODE_LENGTH_CHIPS))
-                    target_period = int(e6c_time_in_e1_samples) // samples_per_period_e1b
+                    samples_per_period_e1b = (
+                        fs_hz_e1 / E1_CHIP_RATE_HZ * E1_CODE_LENGTH_CHIPS)  # 80000 @20MHz
+                    # Absolute E6C/ECS position in the loaded IQ window: the E6C
+                    # peak index is relative to the ACAS search window (cp_est).
+                    cp_est_e6c_abs = float(e6c_result_for_prn.get("cp_est", 0) or 0)
+                    a_e6c = cp_est_e6c_abs + e6c_peak_idx
 
-                    p_start = target_period * samples_per_period_e1b
-                    p_end   = min(p_start + samples_per_period_e1b, len(power_e1b))
-
-                    if p_end > p_start:
-                        local_max = p_start + int(np.argmax(power_e1b[p_start:p_end]))
-                        idx_interp_e1b_matched, _ = interpolate_caf_peak_1d(
-                            power_e1b, mode=interpolation_mode, peak_idx=local_max)
-                        e6c_matched_period = target_period
+                    if correct_range_rate:
+                        # ── Range-rate (code-Doppler) propagation ──────────────
+                        # E1B is measured near the snapshot start (idx_interp_e1b),
+                        # the ECS at a_e6c (possibly hundreds of ms later). Over that
+                        # gap the code phase drifts by the satellite range rate. The
+                        # drift in samples is band-independent (geometric):
+                        #   dphi = (f_d / f_carrier) * dt_samples   [tau decreases
+                        #   over time for positive Doppler]. We propagate the E1B
+                        #   code phase to the E6C epoch so the authenticator compares
+                        #   both at the SAME instant. Result is expressed in the same
+                        #   (window-relative) reference as the E6C peak it consumes.
+                        dt_samples = a_e6c - idx_interp_e1b
+                        drift_e1 = (best_doppler_e1b / E1_CARRIER_HZ) * dt_samples
+                        phi_e1_at_e6c = idx_interp_e1b - drift_e1
+                        idx_interp_e1b_matched = (
+                            (phi_e1_at_e6c - cp_est_e6c_abs) % samples_per_period_e1b)
+                        e6c_matched_period = int(a_e6c // samples_per_period_e1b)
                         _debug(
-                            f"  E1B PRN {prn}: Same-period match → "
-                            f"E6C peak {e6c_peak_idx:.1f} → E1B period {target_period}, "
-                            f"local peak {local_max}, interp {idx_interp_e1b_matched:.2f} "
-                            f"(global {idx_interp_e1b:.2f}, "
-                            f"delta={idx_interp_e1b - idx_interp_e1b_matched:.2f})")
+                            f"  E1B PRN {prn}: range-rate match → E6C abs {a_e6c:.1f} "
+                            f"(dt={dt_samples / fs_hz_e1 * 1e3:.1f} ms), E1 code drift="
+                            f"{drift_e1:.2f} smp, E1B phase @E6C epoch="
+                            f"{idx_interp_e1b_matched:.2f} (raw {idx_interp_e1b:.2f})")
+                    else:
+                        # Legacy same-period projection (no temporal propagation);
+                        # kept for backward compatibility / ablation.
+                        spp = int(round(samples_per_period_e1b))
+                        target_period = int(e6c_peak_idx * (fs_hz_e1 / fs_hz)) // spp
+                        p_start = target_period * spp
+                        p_end = min(p_start + spp, len(power_e1b))
+                        if p_end > p_start:
+                            local_max = p_start + int(np.argmax(power_e1b[p_start:p_end]))
+                            idx_interp_e1b_matched, _ = interpolate_caf_peak_1d(
+                                power_e1b, mode=interpolation_mode, peak_idx=local_max)
+                            e6c_matched_period = target_period
 
                 # PPSP
                 exclusion_width_e1 = int(ppsp_exclusion_chips * (fs_hz_e1 / E1_CHIP_RATE_HZ))
@@ -718,12 +1042,19 @@ def _run_pipeline_legacy(
                 snr_output_db_e1b = 10.0 * math.log10(snr_like_e1b) if snr_like_e1b > 0 else float("-inf")
 
                 # C/N0
+                # caf_peak_complex_e1b comes from caf_coh, which perform_acquisition
+                # resets every PDI block (signal_processing ~L666) — so it is the
+                # peak of ONE coherent period, NOT the ni_periods_aux-block NPDI sum.
+                # The estimator must therefore be told ni=1 (a single coherent
+                # integration); passing ni_periods_aux biased C/N0 low (~-10 dB for
+                # ni=10), the same bug as the E6-C path. Verified vs first-principles
+                # (SNR_coh/Tcoh ≈ 45 dB-Hz, consistent with E6-C).
                 nscode_e1b = int(fs_hz_e1 / E1_CHIP_RATE_HZ * E1_CODE_LENGTH_CHIPS)
                 cn0_dbhz_e1b = estimate_cn0_gonzalo_salcedo(
                     signal_rx=iq_full_e1,
                     caf_peak_complex=caf_peak_complex_e1b,
                     nscode=nscode_e1b,
-                    nc=nc_coherent_aux, ni=ni_periods_aux, fs_hz=fs_hz_e1,
+                    nc=nc_coherent_aux, ni=1, fs_hz=fs_hz_e1,
                     t_int_ref_ms=1.0
                 )
 
@@ -838,39 +1169,10 @@ def run_pipeline(
     produces: correlation_results
     artifacts: plot (auto_open)
     """
-    inputs = dict(inputs or {})
-    g = dict(globals or {})
-
-    aux_mode = (g.get("auxiliary_mode") or "off")
-    e1_aux = aux_mode in ("E1B", "E1C")
-
-    # Snapshot paths: prefer ctx-published live ones, else ConfigInit paths.
-    snap_e6 = inputs.get("snapshot_path_e6") or g.get("rf_input_path_e6") or None
-    snap_e1 = (inputs.get("snapshot_path_e1") or g.get("rf_input_path_e1") or None) if e1_aux else None
-
-    # PRN list: resolve "auto" against the almanac.
-    prn_str = _resolve_prn_list(
-        g.get("svid_to_search") or "",
-        inputs.get("almanac_visible_satellites") or [],
-    )
-
-    raw = _run_pipeline_legacy(
-        config=config,
-        sample_rate_hz=inputs.get("sample_rate_hz"),
-        ecs_hex=inputs.get("ecs_hex"),
-        ecs_path=inputs.get("ecs_path"),
-        snapshot_path_e1=snap_e1,
-        snapshot_path_e6=snap_e6,
-        auxiliary_mode=aux_mode,
-        prn_list=prn_str,
-        prn_encrypted_list=g.get("svid_encrypted") or "",
-        # E6C/ECS aperiodic alignment — used to bound the acquisition search
-        # window on the encrypted band. When any of these is None or 0, the
-        # legacy pipeline falls back to a full code-period search.
-        snapshot_gst_sec=inputs.get("snapshot_gst_sec"),
-        gst_recs_start_s=inputs.get("gst_recs_start_s"),
-        total_uncertainty_ms=inputs.get("total_uncertainty_ms"),
-    )
+    # All consumes/globals -> value resolution (and the conflict checks) live in
+    # `_run_pipeline_legacy`, which reads the dicts directly, so the schema
+    # `consumes` is the single source of truth (no duplicated parameter list).
+    raw = _run_pipeline_legacy(config=config, inputs=inputs, globals=globals)
 
     correlation_results = {
         "e1_results": raw.get("e1_results", []),

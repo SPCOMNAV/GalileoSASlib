@@ -85,11 +85,11 @@ def node_label(block: Dict[str, Any]) -> str:
     # Status with visual indicator
     status = block.get('status', 'UNKNOWN').upper()
     status_icons = {
-        "RUNNING": "⏳",
-        "SUCCESS": "✅",
-        "ERROR": "❌",
-        "CONFIGURED": "⚙️",
-        "READY": "⬜",
+        "RUNNING": "[~]",
+        "SUCCESS": "[OK]",
+        "ERROR": "[X]",
+        "CONFIGURED": "[cfg]",
+        "READY": "[ ]",
     }
     icon = status_icons.get(status, "")
     subtitle = f"STATUS: {status} {icon}"

@@ -510,6 +510,17 @@ def parse_rinex_nav_header(file_path: Path) -> Dict[str, Any]:
                     if 'ionospheric_corr' not in header:
                         header['ionospheric_corr'] = {}
                     header['ionospheric_corr'][corr_type] = line[5:60].strip()
+                    # Galileo NeQuick-G coefficients (ai0, ai1, ai2). These are
+                    # the inputs the NeQuick-G model needs to compute the iono
+                    # delay (used by the SatelliteAuthenticator iono correction).
+                    if corr_type == 'GAL':
+                        try:
+                            vals = line[5:60].replace('D', 'E').split()
+                            header['gal_iono'] = [
+                                float(vals[0]), float(vals[1]), float(vals[2])
+                            ]
+                        except (ValueError, IndexError):
+                            pass
                 elif 'LEAP SECONDS' in line:
                     header['leap_seconds'] = int(line[:6].strip())
         
@@ -859,6 +870,7 @@ def _run_pipeline_legacy(
     eph_path: Optional[Path] = None
     error_msg: Optional[str] = None
     ephemerides_data: List[Dict[str, Any]] = []
+    gal_iono: Optional[List[float]] = None
 
     if eph_type == "broadcast":
         report_status("Downloading broadcast ephemerides from ESA GSSC …", 0.1)
@@ -899,11 +911,56 @@ def _run_pipeline_legacy(
 
             header = parse_rinex_nav_header(eph_path)
             report_result("rinex_version", header.get("version", "unknown"))
+            gal_iono = header.get("gal_iono")
+            if gal_iono:
+                report_result("gal_iono_coeffs", gal_iono)
+                _debug(f"Galileo NeQuick-G coeffs (ai0,ai1,ai2) = {gal_iono}")
+            else:
+                _debug("No GAL IONOSPHERIC CORR in RINEX header "
+                       "(iono correction will need a config override)")
 
             ephemerides_data = parse_rinex_nav_galileo(eph_path)
 
             if prn_list:
                 ephemerides_data = [e for e in ephemerides_data if e["prn"] in prn_list]
+
+            # ── Fallback to the daily IGS combined BRDC for missing data ──────
+            # The hourly products (and gfzrnx-merged files) may omit the
+            # eccentric satellites E14/E18 and/or strip the GAL IONOSPHERIC CORR
+            # header.  The daily combined BRDC00IGS_*_01D_MN.rnx includes every
+            # Galileo SV and the NeQuick-G coefficients, so pull it in to fill
+            # any requested PRN that is missing and the GAL coefficients (needed
+            # by the SatelliteAuthenticator ionospheric correction).
+            present_prns = {e["prn"] for e in ephemerides_data}
+            missing_prns = [p for p in (prn_list or []) if p not in present_prns]
+            if missing_prns or not gal_iono:
+                report_status(
+                    f"Augmenting from IGS daily BRDC "
+                    f"(missing PRNs={missing_prns or 'none'}, "
+                    f"GAL coeffs={'present' if gal_iono else 'absent'}) …", 0.65)
+                try:
+                    brdc_path, brdc_err = download_broadcast_ephemerides_igs(
+                        target_dt, eph_dir, prn_list)
+                    if brdc_path and brdc_path.exists():
+                        if not gal_iono:
+                            brdc_hdr = parse_rinex_nav_header(brdc_path)
+                            gal_iono = brdc_hdr.get("gal_iono")
+                            if gal_iono:
+                                report_result("gal_iono_coeffs", gal_iono)
+                                _debug(f"GAL NeQuick-G coeffs from IGS BRDC = {gal_iono}")
+                        if missing_prns:
+                            brdc_ephs = parse_rinex_nav_galileo(brdc_path)
+                            added = [e for e in brdc_ephs if e["prn"] in missing_prns]
+                            ephemerides_data.extend(added)
+                            still = sorted(set(missing_prns)
+                                           - {e["prn"] for e in added})
+                            _debug(f"Added {len(added)} ephemeris record(s) for "
+                                   f"{sorted(missing_prns)} from IGS BRDC"
+                                   + (f"; still missing {still}" if still else ""))
+                    else:
+                        _debug(f"IGS BRDC augmentation: download failed ({brdc_err})")
+                except Exception as e:
+                    _debug(f"IGS BRDC augmentation failed: {e}")
 
     # =====================================================================
     # SUMMARY / SATELLITE POSITIONS
@@ -930,8 +987,26 @@ def _run_pipeline_legacy(
     report_result("healthy_records", healthy_count)
     report_result("unhealthy_records", unhealthy_count)
 
-    # -- Compute satellite positions for target PRNs -----------------------
+    # -- Compute satellite positions (and range rate for Doppler assist) ---
+    # Receiver ECEF from the configured reference position. The line-of-sight
+    # projection of the satellite velocity gives the range rate, from which
+    # SignalCorrelation derives the expected Doppler per band (f_d = -f·ṙ/c) to
+    # narrow its search window.
+    _C_MPS = 299_792_458.0
+    _RR_DT = 0.5  # s, central-difference step for the velocity estimate
+    _rx_ecef = None
+    try:
+        from utils.skyplot import lla_to_ecef
+        _rx_ecef = lla_to_ecef(
+            float(config.get("reference_latitude", 41.5007)),
+            float(config.get("reference_longitude", 2.1136)),
+            float(config.get("reference_altitude", 146.0)),
+        )
+    except Exception as e:  # noqa: BLE001
+        _debug(f"Receiver ECEF unavailable (range rate disabled): {e}")
+
     satellite_positions: Dict[int, Dict[str, float]] = {}
+    predicted_range_rate_mps: Dict[int, float] = {}
     if ephemerides_data:
         # Galileo time: seconds of week (same epoch as GPS for broadcast)
         gal_epoch = datetime(1999, 8, 22, tzinfo=timezone.utc)
@@ -947,9 +1022,22 @@ def _run_pipeline_legacy(
                 pos = calculate_satellite_position(best, gal_sow)
                 satellite_positions[prn] = pos
                 r = math.sqrt(pos["x"] ** 2 + pos["y"] ** 2 + pos["z"] ** 2)
+                rr_txt = ""
+                if _rx_ecef is not None:
+                    dx, dy, dz = pos["x"] - _rx_ecef[0], pos["y"] - _rx_ecef[1], pos["z"] - _rx_ecef[2]
+                    rng = math.sqrt(dx * dx + dy * dy + dz * dz)
+                    if rng > 0:
+                        p_m = calculate_satellite_position(best, gal_sow - _RR_DT)
+                        p_p = calculate_satellite_position(best, gal_sow + _RR_DT)
+                        vx = (p_p["x"] - p_m["x"]) / (2 * _RR_DT)
+                        vy = (p_p["y"] - p_m["y"]) / (2 * _RR_DT)
+                        vz = (p_p["z"] - p_m["z"]) / (2 * _RR_DT)
+                        rr = (vx * dx + vy * dy + vz * dz) / rng  # m/s, +receding
+                        predicted_range_rate_mps[prn] = rr
+                        rr_txt = f"  ṙ={rr:+.0f} m/s (fd_E1≈{-1575.42e6*rr/_C_MPS:+.0f} Hz)"
                 _debug(
                     f"E{prn:02d} ECEF = ({pos['x']/1e3:.1f}, {pos['y']/1e3:.1f}, {pos['z']/1e3:.1f}) km  "
-                    f"r={r/1e3:.1f} km"
+                    f"r={r/1e3:.1f} km{rr_txt}"
                 )
             except Exception as e:
                 _debug(f"Position computation failed for E{prn:02d}: {e}")
@@ -978,6 +1066,7 @@ def _run_pipeline_legacy(
                     "gps_week": gps_week,
                     "ephemerides_type": eph_type,
                     "source": "esa_gssc",
+                    "gal_iono": gal_iono,
                     "satellite_positions": {
                         f"E{prn:02d}": pos for prn, pos in satellite_positions.items()
                     },
@@ -999,6 +1088,8 @@ def _run_pipeline_legacy(
         "ephemerides_count": len(ephemerides_data),
         "unique_satellites": len(unique_prns),
         "satellite_positions": satellite_positions,
+        "predicted_range_rate_mps": predicted_range_rate_mps,
+        "gal_iono": gal_iono,
         "ephemerides": ephemerides_data,
         "error": error_msg if eph_path is None else None,
     }
@@ -1018,7 +1109,7 @@ def run_pipeline(
     """Schema-driven entry point.
     consumes: snapshot_path_e6, snapshot_path_e1
               (rf_input_*, svid_to_search come from globals)
-    produces: ephemerides_data
+    produces: ephemerides_data, predicted_range_rate_mps
     """
     inputs = dict(inputs or {})
     g = dict(globals or {})
@@ -1047,6 +1138,8 @@ def run_pipeline(
     return {
         "outputs": {
             "ephemerides_data": raw,
+            "predicted_range_rate_mps": (raw.get("predicted_range_rate_mps") or {})
+            if isinstance(raw, dict) else {},
         },
         "summary": {
             "success": raw.get("success") if isinstance(raw, dict) else False,

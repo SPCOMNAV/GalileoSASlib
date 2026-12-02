@@ -33,7 +33,7 @@
           "type": "float",
           "component": "input",
           "width": 4,
-          "default": 0.10,
+          "default": 0.1,
           "path": "receiver_clock_uncertainty_ms",
           "props": {
             "type": "number",
@@ -81,6 +81,10 @@
   ],
   "result_display": {
     "type": "summary",
-    "fields": ["enabled", "total_uncertainty_ms", "components"]
+    "fields": [
+      "enabled",
+      "total_uncertainty_ms",
+      "components"
+    ]
   }
 }

@@ -2,13 +2,17 @@
   "block_name": "Satellite Authenticator",
   "description": "Verifies signal authentication by comparing E1B and E6C code delays. Based on Galileo SAS paper (IEEE TAES 2023).",
   "consumes": [
-    "correlation_results"
+    "correlation_results",
+    "ephemerides_data"
   ],
   "produces": [
     "authentication_results"
   ],
   "artifacts": {
-    "plot": {"type": "html", "auto_open": true}
+    "plot": {
+      "type": "html",
+      "auto_open": true
+    }
   },
   "execution": {},
   "has_result_callbacks": true,
@@ -26,13 +30,52 @@
           "default": 3.0,
           "path": "kappa",
           "options": [
-            {"label": "κ=2 (95.45%)", "value": 2.0},
-            {"label": "κ=2.5 (98.76%)", "value": 2.5},
-            {"label": "κ=3 (99.73%)", "value": 3.0},
-            {"label": "κ=3.5 (99.95%)", "value": 3.5},
-            {"label": "κ=4 (99.99%)", "value": 4.0}
+            {
+              "label": "κ=2 (95.45%)",
+              "value": 2.0
+            },
+            {
+              "label": "κ=2.5 (98.76%)",
+              "value": 2.5
+            },
+            {
+              "label": "κ=3 (99.73%)",
+              "value": 3.0
+            },
+            {
+              "label": "κ=3.5 (99.95%)",
+              "value": 3.5
+            },
+            {
+              "label": "κ=4 (99.99%)",
+              "value": 4.0
+            }
           ],
           "help": "Confidence factor for authentication threshold. Higher κ = more conservative (fewer false positives, more false negatives)"
+        },
+        {
+          "id": "auth_reference_signal",
+          "label": "Authentication reference",
+          "type": "string",
+          "component": "select",
+          "width": 6,
+          "default": "AUTO",
+          "path": "auth_reference_signal",
+          "options": [
+            {
+              "label": "Auto (chosen auxiliary band)",
+              "value": "AUTO"
+            },
+            {
+              "label": "E1-B (classic, cross-band)",
+              "value": "E1B"
+            },
+            {
+              "label": "E6-B (in-situ, same band)",
+              "value": "E6B"
+            }
+          ],
+          "help": "Public reference the encrypted E6-C is compared against. AUTO: follow the auxiliary band selected in ConfigInit (auxiliary_mode, e.g. E1B) — verdict and plot use that band. E1B: classic SAS metric δ=τ_E6C−τ_E1B, carries the E1/E6 inter-frequency bias (BGD+iono+HWB) which must be compensated. E6B: same-frequency in-situ reference δ=τ_E6C−τ_E6B, so BGD/iono/HWB cancel intrinsically — authenticates with NO calibration (diagnostic). With E6B the deterministic δ and auto-calibrate are ignored."
         },
         {
           "id": "sigma_auth_m",
@@ -75,6 +118,91 @@
             "placeholder": "0.0"
           },
           "help": "Total E1-E6 systematic bias (δ_E1,E6 = BGD + iono + HWB_rx) in samples. Only used when auto-calibrate is OFF. Determine via lab calibration or from a previous auto-calibration run. At 20MHz: 1 sample ≈ 15m."
+        }
+      ]
+    },
+    {
+      "title": "Ionospheric Correction (NeQuick-G)",
+      "description": "Compensate the deterministic E1↔E6 ionospheric differential δI = I_E1·(f1²/f6²−1) (TAES 2023, Eq. 14/17-18). Uses the broadcast Galileo coefficients (RINEX GAL line) + satellite/receiver geometry via the NeQuick-G model. Only applies to the cross-band E1-B reference with auto-calibrate OFF.",
+      "fields": [
+        {
+          "id": "iono_correction",
+          "label": "Ionospheric correction",
+          "type": "string",
+          "component": "select",
+          "width": 6,
+          "default": "off",
+          "path": "iono_correction",
+          "options": [
+            {
+              "label": "Off (no iono correction)",
+              "value": "off"
+            },
+            {
+              "label": "NeQuick-G (broadcast coeffs)",
+              "value": "nequick"
+            }
+          ],
+          "help": "NeQuick-G: compute the per-PRN E1 slant ionospheric delay from the broadcast ai0/ai1/ai2 coefficients and the satellite geometry, then apply δI = I_E1·(f1²/f6²−1) to the expected E1↔E6 offset. Requires the 'nequick' package and ephemerides (satellite positions + GAL coeffs)."
+        },
+        {
+          "id": "receiver_altitude_m",
+          "label": "Receiver altitude (m)",
+          "type": "float",
+          "component": "input",
+          "width": 6,
+          "default": 0.0,
+          "path": "receiver_altitude_m",
+          "props": {
+            "type": "number",
+            "step": 1,
+            "placeholder": "0.0"
+          },
+          "help": "Receiver geodetic altitude (WGS84) used by NeQuick. Lat/lon are taken from the snapshot filename. Minor effect on STEC."
+        },
+        {
+          "id": "iono_e1_delay_m",
+          "label": "Manual I_E1 slant delay (m)",
+          "type": "float",
+          "component": "input",
+          "width": 6,
+          "default": 0.0,
+          "path": "iono_e1_delay_m",
+          "props": {
+            "type": "number",
+            "step": 0.1,
+            "placeholder": "0.0"
+          },
+          "help": "Manual override of the E1 slant ionospheric delay in meters (applied to all PRNs). Used when iono correction is 'off' but you still want a deterministic δI. NeQuick (per-PRN) takes precedence when enabled and available."
+        },
+        {
+          "id": "bgd_e1_e6_m",
+          "label": "BGD E1/E6 (m)",
+          "type": "float",
+          "component": "input",
+          "width": 6,
+          "default": 0.0,
+          "path": "bgd_e1_e6_m",
+          "props": {
+            "type": "number",
+            "step": 0.1,
+            "placeholder": "0.0"
+          },
+          "help": "Deterministic satellite Broadcast Group Delay between E1 and E6 in meters, added to δ_E1,E6. Only used when auto-calibrate is OFF."
+        },
+        {
+          "id": "iono_gal_coeffs",
+          "label": "GAL iono coeffs override",
+          "type": "string",
+          "component": "input",
+          "width": 12,
+          "default": "",
+          "optional": true,
+          "path": "iono_gal_coeffs",
+          "props": {
+            "placeholder": "ai0,ai1,ai2  (e.g. 120.50,0.56641,0.022064)"
+          },
+          "help": "Optional override of the Galileo NeQuick-G coefficients (comma-separated ai0,ai1,ai2). Use when the downloaded RINEX header lacks the GAL IONOSPHERIC CORR line (e.g. gfzrnx-merged files). These are a global daily broadcast, so any same-day station works."
         }
       ]
     },

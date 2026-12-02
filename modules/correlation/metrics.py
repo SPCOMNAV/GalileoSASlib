@@ -167,7 +167,7 @@ def estimate_cn0_gonzalo_salcedo(
     """
     _check_numpy()
     
-    # Gonzalo-Salcedo estimator (Terris, v0.2, docs/estimate_cn0.pdf):
+    # Gonzalo-Salcedo estimator (Terris, v0.2):
     #
     #   Bn  = Fs
     #   EZ  = |peakMaxVal|^2 * Nscode

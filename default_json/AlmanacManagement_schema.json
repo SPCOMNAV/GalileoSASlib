@@ -8,7 +8,10 @@
     "user_lon"
   ],
   "artifacts": {
-    "skyplot": {"type": "html", "auto_open": false}
+    "skyplot": {
+      "type": "html",
+      "auto_open": false
+    }
   },
   "execution": {},
   "has_result_callbacks": true,
@@ -26,8 +29,14 @@
           "default": "gsc_europa",
           "path": "almanac_source",
           "options": [
-            {"label": "GSC Europa (Official Galileo Service Centre)", "value": "gsc_europa"},
-            {"label": "ESA GNSS Service Centre", "value": "esa_gssc"}
+            {
+              "label": "GSC Europa (Official Galileo Service Centre)",
+              "value": "gsc_europa"
+            },
+            {
+              "label": "ESA GNSS Service Centre",
+              "value": "esa_gssc"
+            }
           ],
           "help": "GSC Europa is the official Galileo Service Centre with current almanacs. ESA GSSC provides archive access."
         },
@@ -40,9 +49,18 @@
           "default": "yuma",
           "path": "almanac_format",
           "options": [
-            {"label": "YUMA (Standard format)", "value": "yuma"},
-            {"label": "XML (Galileo-specific)", "value": "xml"},
-            {"label": "SEM (Standard Exchange Medium)", "value": "sem"}
+            {
+              "label": "YUMA (Standard format)",
+              "value": "yuma"
+            },
+            {
+              "label": "XML (Galileo-specific)",
+              "value": "xml"
+            },
+            {
+              "label": "SEM (Standard Exchange Medium)",
+              "value": "sem"
+            }
           ],
           "help": "YUMA is the most common format supported by GNSS receivers"
         }

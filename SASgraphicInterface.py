@@ -2,10 +2,10 @@
 """
 SASgraphicInterface.py
 ----------------------
-Launcher for the SAS (Satellite Authentication System) Dashboard UI.
+Launcher for the Galileo SAS (Signal Authentication Service) dashboard UI.
 
 This script starts the web-based graphical interface for configuring,
-monitoring, and executing the OSNMA authentication pipeline.
+monitoring, and executing the SAS authentication pipeline.
 
 Features:
     - Visual pipeline flow diagram with interactive blocks

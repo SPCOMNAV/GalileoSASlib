@@ -12,7 +12,9 @@
   ],
   "artifacts": {},
   "execution": {
-    "parallel_with": ["SnapshotRecording"],
+    "parallel_with": [
+      "SnapshotRecording"
+    ],
     "required_when": "globals.svid_encrypted"
   },
   "has_result_callbacks": false,
@@ -110,7 +112,11 @@
           "component": "input",
           "width": 2,
           "default": 22,
-          "props": {"type": "number", "min": 1, "max": 65535},
+          "props": {
+            "type": "number",
+            "min": 1,
+            "max": 65535
+          },
           "path": "ssh_port",
           "help": "SSH port",
           "dependsOn": {
@@ -124,7 +130,7 @@
           "type": "string",
           "component": "input",
           "width": 3,
-          "default": "osarda",
+          "default": "",
           "path": "ssh_username",
           "help": "SSH username",
           "dependsOn": {
@@ -167,7 +173,11 @@
           "component": "input",
           "width": 2,
           "default": 50567,
-          "props": {"type": "number", "min": 1, "max": 65535},
+          "props": {
+            "type": "number",
+            "min": 1,
+            "max": 65535
+          },
           "path": "ssh_remote_port",
           "help": "Target server port",
           "dependsOn": {
@@ -182,7 +192,11 @@
           "component": "input",
           "width": 2,
           "default": 50567,
-          "props": {"type": "number", "min": 1024, "max": 65535},
+          "props": {
+            "type": "number",
+            "min": 1024,
+            "max": 65535
+          },
           "path": "ssh_local_port",
           "help": "Local port for tunnel (localhost:PORT)",
           "dependsOn": {
@@ -223,7 +237,10 @@
           "component": "input",
           "width": 4,
           "default": 60,
-          "props": {"type": "number", "min": 10},
+          "props": {
+            "type": "number",
+            "min": 10
+          },
           "path": "online_timeout",
           "help": "Request timeout in seconds"
         }
@@ -278,7 +295,10 @@
           "component": "input",
           "width": 3,
           "default": 120,
-          "props": {"type": "number", "min": 1},
+          "props": {
+            "type": "number",
+            "min": 1
+          },
           "path": "recs_duration_sec",
           "help": "Total duration in seconds. Server bundles all needed RECS files (1 min each)."
         },
@@ -289,7 +309,10 @@
           "component": "input",
           "width": 3,
           "default": 300,
-          "props": {"type": "number", "min": 0},
+          "props": {
+            "type": "number",
+            "min": 0
+          },
           "path": "recs_rtba_deciseconds",
           "help": "Time Between Authentications in deciseconds (e.g., 300 = 30 sec)"
         },
@@ -311,7 +334,10 @@
           "component": "input",
           "width": 2,
           "default": 0,
-          "props": {"type": "number", "min": 0},
+          "props": {
+            "type": "number",
+            "min": 0
+          },
           "path": "recs_kdi",
           "help": "Key Delay Indicator"
         },
@@ -322,7 +348,11 @@
           "component": "input",
           "width": 2,
           "default": 0,
-          "props": {"type": "number", "min": 0, "max": 1},
+          "props": {
+            "type": "number",
+            "min": 0,
+            "max": 1
+          },
           "path": "recs_rand",
           "help": "Randomization flag (0 or 1)"
         },
@@ -333,7 +363,10 @@
           "component": "input",
           "width": 2,
           "default": 3,
-          "props": {"type": "number", "min": 1},
+          "props": {
+            "type": "number",
+            "min": 1
+          },
           "path": "recs_nchip",
           "help": "RECS Sequence duration / Number of chips"
         }
