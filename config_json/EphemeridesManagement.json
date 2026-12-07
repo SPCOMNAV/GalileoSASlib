@@ -8,5 +8,6 @@
   "save_ephemerides_file": true,
   "reference_latitude": 41.5007,
   "reference_longitude": 2.1136,
-  "reference_altitude": 146.0
+  "reference_altitude": 146.0,
+  "local_ephemerides_file": ""
 }

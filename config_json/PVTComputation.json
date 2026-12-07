@@ -16,5 +16,8 @@
   "apl_e6_source": "auto",
   "apl_min_elevation_deg": 10.0,
   "pvt_fill_target": 0,
-  "pvt_prn_list": ""
+  "pvt_prn_list": "",
+  "weather_pressure_hpa": null,
+  "weather_temperature_c": null,
+  "weather_humidity_pct": null
 }

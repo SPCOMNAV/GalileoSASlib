@@ -20,6 +20,7 @@ Data Formats Supported:
 from __future__ import annotations
 
 import os
+import shutil
 import re
 import requests
 from datetime import datetime, timezone, timedelta
@@ -117,6 +118,25 @@ SIMULATED_ALMANAC = [
 ]
 
 ################################################# SCHEMA / CONFIG LOADERS #################################################
+
+
+def _serve_local_file(path_str: str, what: str):
+    """Download-function stand-in that copies a local file to the output folder.
+    Relative paths are taken from the SASlib folder."""
+    src = Path(path_str)
+    if not src.is_absolute():
+        src = BASE_DIR / src
+
+    def _serve(_target_datetime, output_dir, *_args, **_kwargs):
+        if not src.is_file():
+            return None, f"local {what} file not found: {src}"
+        out = Path(output_dir)
+        out.mkdir(parents=True, exist_ok=True)
+        dst = out / src.name
+        if dst.resolve() != src.resolve():
+            shutil.copy2(src, dst)
+        return dst, None
+    return _serve, src
 
 def load_schema() -> Dict[str, Any]:
     """Load the block schema from JSON."""
@@ -639,6 +659,8 @@ def _run_pipeline_legacy(
     use_current_time = coerce_bool(config.get("use_current_time", True))
     target_datetime_str = coerce_string(config.get("target_datetime", ""))
     save_almanac = coerce_bool(config.get("save_almanac_file", True))
+    # Local almanac file instead of downloading (empty = download)
+    local_alm = coerce_string(config.get("local_almanac_file", "") or "").strip()
     
     # Determine target datetime for almanac download (current time)
     target_dt = datetime.now(timezone.utc)
@@ -674,14 +696,20 @@ def _run_pipeline_legacy(
     
     report_status(f"Downloading almanac from {source}...", 0.2)
     
+    _dl_gsc, _dl_esa = download_almanac_gsc_europa, download_almanac_esa_gssc
+    if local_alm:
+        _dl_local, _local_src = _serve_local_file(local_alm, "almanac")
+        _dl_gsc = _dl_esa = _dl_local
+        report_status(f"Using the local almanac file {_local_src.name}", 0.2)
+
     # Download almanac based on source
     almanac_path = None
     error_msg = None
     
     if source == "gsc_europa":
-        almanac_path, error_msg = download_almanac_gsc_europa(target_dt, almanac_dir, format_type)
+        almanac_path, error_msg = _dl_gsc(target_dt, almanac_dir, format_type)
     elif source == "esa_gssc":
-        almanac_path, error_msg = download_almanac_esa_gssc(target_dt, almanac_dir, format_type)
+        almanac_path, error_msg = _dl_esa(target_dt, almanac_dir, format_type)
     else:
         error_msg = f"Unknown almanac source: {source}"
     
@@ -691,9 +719,9 @@ def _run_pipeline_legacy(
         
         alt_source = "esa_gssc" if source == "gsc_europa" else "gsc_europa"
         if alt_source == "gsc_europa":
-            almanac_path, error_msg = download_almanac_gsc_europa(target_dt, almanac_dir, format_type)
+            almanac_path, error_msg = _dl_gsc(target_dt, almanac_dir, format_type)
         else:
-            almanac_path, error_msg = download_almanac_esa_gssc(target_dt, almanac_dir, format_type)
+            almanac_path, error_msg = _dl_esa(target_dt, almanac_dir, format_type)
     
     # Parse almanac if downloaded
     satellites_data = []

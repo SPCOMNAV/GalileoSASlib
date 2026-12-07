@@ -1429,6 +1429,15 @@ def _run_pipeline_legacy(
     autonomous_mode = coerce_bool(config.get("autonomous_mode", False))
     tropo_model = str(config.get("tropo_model", "saastamoinen_niell")).lower()
     weather_assisted = coerce_bool(config.get("weather_assisted", True))
+    # Fixed surface weather instead of the current open-meteo values (all three set)
+    weather_fixed = None
+    _wx = [config.get(k) for k in ("weather_pressure_hpa", "weather_temperature_c", "weather_humidity_pct")]
+    if all(v not in (None, "") for v in _wx):
+        try:
+            weather_fixed = {"pressure_hpa": float(_wx[0]), "temperature_k": float(_wx[1]) + 273.15,
+                             "humidity_pct": float(_wx[2]), "source": "configuration"}
+        except (TypeError, ValueError):
+            weather_fixed = None
     # Authentication Protection Level (Ramírez 2026, see utils/apl.py)
     apl_enabled = coerce_bool(config.get("apl_enabled", True))
     apl_pfa = coerce_float(config.get("apl_pfa", 1e-3))
@@ -1664,7 +1673,9 @@ def _run_pipeline_legacy(
     tropo_cfg: Dict[str, Any] = {"model": tropo_model,
                                  "doy": float(target_dt.timetuple().tm_yday),
                                  "met": None}
-    if tropo_model == "saastamoinen_niell" and weather_assisted:
+    if tropo_model == "saastamoinen_niell" and weather_fixed is not None:
+        tropo_cfg["met"] = dict(weather_fixed)
+    elif tropo_model == "saastamoinen_niell" and weather_assisted:
         from utils.troposphere import fetch_weather
         tropo_cfg["met"] = fetch_weather(ref_lat, ref_lon, logger=_debug)
     report_result("tropo_model", tropo_model)

@@ -32,6 +32,7 @@ def plot_code_delay_comparison(
     time_label: Optional[str] = None,
     ref_label: str = "E6-C (decrypted ECS) — ref.",
     test_label: str = "E1-B (public, BOC)",
+    pdf_backend: str = "matplotlib",
 ) -> List[str]:
     """
     Draw the E1-B vs E6-C comparison for one PRN and save it as PDF + PNG.
@@ -186,31 +187,16 @@ def plot_code_delay_comparison(
         fig.savefig(p, bbox_inches="tight")
         saved.append(str(p))
 
-    # LaTeX export: native PGF vector if a TeX engine is available
-    # (matches document fonts, fully editable), else a standalone .tex wrapper
-    # that \includegraphics the PDF. Either way the user gets a compilable .tex.
+    # LaTeX export: standalone .tex with the figure as PGF code (compiles on its
+    # own with pdflatex, Latin Modern). With pdf_backend="latex" the .pdf is that
+    # compiled .tex instead of matplotlib's own PDF (when pdflatex is installed).
     tex_path = out.with_suffix(".tex")
-    pgf_ok = False
     try:
-        fig.savefig(out.with_suffix(".pgf"), bbox_inches="tight")
-        saved.append(str(out.with_suffix(".pgf")))
-        pgf_ok = True
-    except Exception:
-        pgf_ok = False
-    try:
-        if pgf_ok:
-            tex_path.write_text(
-                "\\documentclass[border=2pt]{standalone}\n"
-                "\\usepackage{pgf}\n\\begin{document}\n"
-                f"  \\input{{{out.with_suffix('.pgf').name}}}\n"
-                "\\end{document}\n", encoding="utf-8")
-        else:
-            tex_path.write_text(
-                "\\documentclass[border=2pt]{standalone}\n"
-                "\\usepackage{graphicx}\n\\begin{document}\n"
-                f"  \\includegraphics[width=\\linewidth]{{{out.with_suffix('.pdf').name}}}\n"
-                "\\end{document}\n", encoding="utf-8")
+        from .latex_export import compile_tex_to_pdf, write_standalone_tex
+        write_standalone_tex(fig, tex_path)
         saved.append(str(tex_path))
+        if str(pdf_backend).strip().lower() == "latex":
+            compile_tex_to_pdf(tex_path, out.with_suffix(".pdf"))
     except Exception:
         pass
 

@@ -216,6 +216,19 @@
             "placeholder": "ai0,ai1,ai2  (e.g. 120.50,0.56641,0.022064)"
           },
           "help": "Optional override of the Galileo NeQuick-G coefficients (comma-separated ai0,ai1,ai2). Use when the downloaded RINEX header lacks the GAL IONOSPHERIC CORR line (e.g. gfzrnx-merged files). These are a global daily broadcast, so any same-day station works."
+        },
+        {
+          "id": "local_ionex_file",
+          "label": "Local IONEX file",
+          "type": "string",
+          "component": "input",
+          "width": 12,
+          "default": "",
+          "path": "local_ionex_file",
+          "props": {
+            "placeholder": "data/<session>/auxiliary/ionex/<file>"
+          },
+          "help": "IONEX file used by the 'maps' source instead of downloading it (relative paths are taken from the SASlib folder). Empty: download."
         }
       ]
     },
@@ -399,6 +412,26 @@
             "field": "save_results",
             "value": true
           }
+        },
+        {
+          "id": "peak_comparison_pdf",
+          "label": "Comparison figure PDF",
+          "type": "string",
+          "component": "select",
+          "width": 6,
+          "default": "matplotlib",
+          "path": "peak_comparison_pdf",
+          "options": [
+            {
+              "label": "matplotlib",
+              "value": "matplotlib"
+            },
+            {
+              "label": "LaTeX (pdflatex)",
+              "value": "latex"
+            }
+          ],
+          "help": "PDF of the E1-B vs E6-C comparison figure: matplotlib's own PDF, or its standalone .tex compiled with pdflatex (Latin Modern; falls back to matplotlib's without pdflatex)."
         }
       ]
     }

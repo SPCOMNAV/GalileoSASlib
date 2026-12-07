@@ -14,6 +14,7 @@ and provides orbital elements + position computation via Kepler propagation.
 from __future__ import annotations
 
 import os
+import shutil
 import re
 import gzip
 import time
@@ -65,6 +66,25 @@ ESA_WEBFTP_CHDIR = f"{ESA_WEBFTP_BASE}/chdir.html"
 ESA_WEBFTP_DOWNLOAD = f"{ESA_WEBFTP_BASE}"  # /?download&filename=...
 
 ################################################# SCHEMA / CONFIG LOADERS #################################################
+
+
+def _serve_local_file(path_str: str, what: str):
+    """Download-function stand-in that copies a local file to the output folder.
+    Relative paths are taken from the SASlib folder."""
+    src = Path(path_str)
+    if not src.is_absolute():
+        src = BASE_DIR / src
+
+    def _serve(_target_datetime, output_dir, *_args, **_kwargs):
+        if not src.is_file():
+            return None, f"local {what} file not found: {src}"
+        out = Path(output_dir)
+        out.mkdir(parents=True, exist_ok=True)
+        dst = out / src.name
+        if dst.resolve() != src.resolve():
+            shutil.copy2(src, dst)
+        return dst, None
+    return _serve, src
 
 def load_schema() -> Dict[str, Any]:
     """Load the block schema from JSON."""
@@ -841,6 +861,8 @@ def _run_pipeline_legacy(
     use_current_time = coerce_bool(config.get("use_current_time", True))
     target_datetime_str = coerce_string(config.get("target_datetime", ""))
     save_ephemerides = coerce_bool(config.get("save_ephemerides_file", True))
+    # Local RINEX navigation file instead of downloading (empty = download)
+    local_eph = coerce_string(config.get("local_ephemerides_file", "") or "").strip()
     prn_filter_cfg = coerce_string(config.get("prn_filter", ""))
 
     # -- Determine target datetime ----------------------------------------
@@ -908,6 +930,12 @@ def _run_pipeline_legacy(
     ephemerides_data: List[Dict[str, Any]] = []
     gal_iono: Optional[List[float]] = None
 
+    _dl_esa, _dl_igs = download_broadcast_ephemerides_esa, download_broadcast_ephemerides_igs
+    if local_eph:
+        _dl_local, _local_src = _serve_local_file(local_eph, "ephemerides")
+        _dl_esa = _dl_igs = _dl_local
+        report_status(f"Using the local ephemerides file {_local_src.name}", 0.05)
+
     if eph_type == "broadcast":
         # The BKG "world" combined BRDC of the day is global and refreshed
         # hourly; the ESA hourly products are per STATION (whatever that site
@@ -915,7 +943,7 @@ def _run_pipeline_legacy(
         # Europe), so they are only the fallback.
         report_status("Downloading broadcast ephemerides from IGS BKG (world BRDC) …", 0.1)
         try:
-            eph_path, error_msg = download_broadcast_ephemerides_igs(
+            eph_path, error_msg = _dl_igs(
                 target_dt, eph_dir, prn_list,
             )
         except Exception as e:
@@ -926,7 +954,7 @@ def _run_pipeline_legacy(
         if not eph_path or not eph_path.exists():
             report_status(f"IGS BKG failed ({error_msg}), trying ESA GSSC hourly …", 0.2)
             try:
-                eph_path, error_msg_esa = download_broadcast_ephemerides_esa(
+                eph_path, error_msg_esa = _dl_esa(
                     target_dt, eph_dir, prn_list,
                 )
                 if eph_path and eph_path.exists():
@@ -997,7 +1025,7 @@ def _run_pipeline_legacy(
                     f"(missing PRNs={missing_prns or 'none'}, "
                     f"GAL coeffs={'present' if gal_iono else 'absent'}) …", 0.65)
                 try:
-                    brdc_path, brdc_err = download_broadcast_ephemerides_igs(
+                    brdc_path, brdc_err = _dl_igs(
                         target_dt, eph_dir, prn_list)
                     if brdc_path and brdc_path.exists():
                         if not gal_iono:

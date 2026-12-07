@@ -63,6 +63,19 @@
             }
           ],
           "help": "YUMA is the most common format supported by GNSS receivers"
+        },
+        {
+          "id": "local_almanac_file",
+          "label": "Local almanac file",
+          "type": "string",
+          "component": "input",
+          "width": 12,
+          "default": "",
+          "path": "local_almanac_file",
+          "props": {
+            "placeholder": "data/<session>/auxiliary/almanac/<file>.xml"
+          },
+          "help": "Read the almanac from this file instead of downloading it (relative paths are taken from the SASlib folder). Empty: download."
         }
       ]
     },

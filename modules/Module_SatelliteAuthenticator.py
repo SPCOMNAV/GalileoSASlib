@@ -623,6 +623,7 @@ def generate_e1b_e6c_peak_comparison(
     window_samples: int = 8,
     interp_factor: int = 50,
     reference_signal: str = "E1B",
+    pdf_backend: str = "matplotlib",
 ) -> Optional[str]:
     """
     Generate the code-delay comparison figure (reference vs E6-C, one per
@@ -698,7 +699,8 @@ def generate_e1b_e6c_peak_comparison(
         try:
             saved += plot_code_delay_comparison(
                 int(prn), x6, y6, x1, y1, float(delta), float(gamma_auth_m),
-                float(sample_rate_hz), outdir / f"{fbase}{prn}", test_label=test_label)
+                float(sample_rate_hz), outdir / f"{fbase}{prn}", test_label=test_label,
+                pdf_backend=pdf_backend)
         except Exception as e:
             console_log("SatelliteAuthenticator", f"Warning: plot PRN{prn} failed: {e}")
 
@@ -1067,6 +1069,7 @@ def generate_authentication_plots(
     output_path: Optional[Path] = None,
     correlation_profiles: Optional[Dict[str, Any]] = None,
     sample_rate_hz: float = 20e6,
+    pdf_backend: str = "matplotlib",
 ) -> Optional[Tuple[str, Optional[str]]]:
     """
     Generate interactive authentication visualization plots.
@@ -1351,6 +1354,7 @@ def generate_authentication_plots(
                 sample_rate_hz=sample_rate_hz,
                 output_path=output_path,
                 reference_signal=_ref_sig,
+                pdf_backend=pdf_backend,
             )
         except Exception as e:
             console_log("SatelliteAuthenticator",
@@ -1506,6 +1510,8 @@ def _run_pipeline_legacy(
     # scalar iono_e1_delay_m above stays as a manual fallback/override.
     iono_correction = str(config.get("iono_correction",
                                      defaults.get("iono_correction", "off"))).lower()
+    # Local IONEX file for the "maps" source instead of downloading (empty = download)
+    local_ionex = str(config.get("local_ionex_file", "") or "").strip()
     receiver_altitude_m = coerce_float(
         config.get("receiver_altitude_m", defaults.get("receiver_altitude_m", 0.0)), 0.0)
     # Resolve the Galileo NeQuick-G coefficients: prefer the GAL line parsed from
@@ -1733,10 +1739,21 @@ def _run_pipeline_legacy(
                 return _ionex_state["grid"]
             _ionex_state["tried"] = True
             try:
-                grid, _err = _ensure_grid(
-                    epoch,
-                    logger=lambda m: console_log("SatelliteAuthenticator",
-                                                 f"[IONEX] {m}"))
+                if local_ionex:
+                    from utils.ionex import parse_ionex as _parse_ionex
+                    _lp = Path(local_ionex)
+                    if not _lp.is_absolute():
+                        _lp = BASE_DIR / _lp
+                    if _lp.is_file():
+                        console_log("SatelliteAuthenticator", f"[IONEX] using the local file {_lp.name}")
+                        grid, _err = _parse_ionex(_lp), None
+                    else:
+                        grid, _err = None, f"local IONEX file not found: {_lp}"
+                else:
+                    grid, _err = _ensure_grid(
+                        epoch,
+                        logger=lambda m: console_log("SatelliteAuthenticator",
+                                                     f"[IONEX] {m}"))
                 if grid is None:
                     console_log("SatelliteAuthenticator",
                                 f"IONEX maps unavailable: {_err}")
@@ -2327,6 +2344,7 @@ def _run_pipeline_legacy(
                     output_path=plots_path,
                     correlation_profiles=correlation_results.get("correlation_profiles"),
                     sample_rate_hz=sample_rate_hz,
+                    pdf_backend=str(config.get("peak_comparison_pdf", "matplotlib") or "matplotlib"),
                 )
                 if plot_result:
                     main_plot, comparison_plot = plot_result

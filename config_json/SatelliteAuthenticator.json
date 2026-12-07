@@ -14,5 +14,7 @@
   "sigma_noise_e6_m": 2.5,
   "generate_plots": false,
   "save_results": true,
-  "output_directory": "results/authentication"
+  "output_directory": "results/authentication",
+  "peak_comparison_pdf": "matplotlib",
+  "local_ionex_file": ""
 }

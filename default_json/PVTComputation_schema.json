@@ -91,6 +91,48 @@
             "field": "tropo_model",
             "value": "saastamoinen_niell"
           }
+        },
+        {
+          "id": "weather_pressure_hpa",
+          "label": "Fixed pressure (hPa)",
+          "type": "float",
+          "component": "input",
+          "width": 4,
+          "default": null,
+          "path": "weather_pressure_hpa",
+          "props": {
+            "type": "number",
+            "step": 0.1
+          },
+          "help": "With the temperature and humidity: fixed surface weather for the Saastamoinen delays instead of the current open-meteo values (e.g. the weather logged on the day of the recording). Empty: not used."
+        },
+        {
+          "id": "weather_temperature_c",
+          "label": "Fixed temperature (°C)",
+          "type": "float",
+          "component": "input",
+          "width": 4,
+          "default": null,
+          "path": "weather_temperature_c",
+          "props": {
+            "type": "number",
+            "step": 0.1
+          },
+          "help": "See 'Fixed pressure'."
+        },
+        {
+          "id": "weather_humidity_pct",
+          "label": "Fixed relative humidity (%)",
+          "type": "float",
+          "component": "input",
+          "width": 4,
+          "default": null,
+          "path": "weather_humidity_pct",
+          "props": {
+            "type": "number",
+            "step": 1
+          },
+          "help": "See 'Fixed pressure'."
         }
       ]
     },
