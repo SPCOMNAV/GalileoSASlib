@@ -293,6 +293,16 @@
             "type": "number",
             "min": 1
           }
+        },
+        {
+          "id": "ecs_correlation_figure",
+          "label": "ECS correlation figure (PDF/TeX)",
+          "type": "bool",
+          "component": "checkbox",
+          "width": 6,
+          "default": false,
+          "path": "ecs_correlation_figure",
+          "help": "Write the full-window correlation of each decrypted ECS (ecs_correlation_PRN<n>.pdf/.tex in the plots folder), as Figs. 6/7 of the ION GNSS+ 2026 paper. Adds one full-window correlation per encrypted PRN; the PDF is compiled with pdflatex when it is installed."
         }
       ]
     }

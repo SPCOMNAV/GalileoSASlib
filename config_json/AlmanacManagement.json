@@ -3,5 +3,6 @@
   "almanac_format": "yuma",
   "use_current_time": true,
   "target_datetime": "",
-  "save_almanac_file": true
+  "save_almanac_file": true,
+  "local_almanac_file": ""
 }

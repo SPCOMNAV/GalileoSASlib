@@ -17,5 +17,6 @@
   "exp_n_coh": 2.0,
   "save_all_cafs": false,
   "interpolation_mode": "quadratic-polynomial-3-points",
-  "ppsp_exclusion_chips": 50
+  "ppsp_exclusion_chips": 50,
+  "ecs_correlation_figure": false
 }

@@ -385,6 +385,26 @@
             "field": "save_results",
             "value": true
           }
+        },
+        {
+          "id": "peak_comparison_pdf",
+          "label": "Comparison figure PDF",
+          "type": "string",
+          "component": "select",
+          "width": 6,
+          "default": "matplotlib",
+          "path": "peak_comparison_pdf",
+          "options": [
+            {
+              "label": "matplotlib",
+              "value": "matplotlib"
+            },
+            {
+              "label": "LaTeX (pdflatex)",
+              "value": "latex"
+            }
+          ],
+          "help": "PDF of the E1-B vs E6-C comparison figure: matplotlib's own PDF, or its standalone .tex compiled with pdflatex (Latin Modern; falls back to matplotlib's without pdflatex)."
         }
       ]
     }

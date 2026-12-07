@@ -5,5 +5,6 @@
   "use_current_time": true,
   "target_datetime": "",
   "prn_filter": "",
-  "save_ephemerides_file": true
+  "save_ephemerides_file": true,
+  "local_ephemerides_file": ""
 }

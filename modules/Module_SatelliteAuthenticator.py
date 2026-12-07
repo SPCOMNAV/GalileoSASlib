@@ -623,6 +623,7 @@ def generate_e1b_e6c_peak_comparison(
     window_samples: int = 8,
     interp_factor: int = 50,
     reference_signal: str = "E1B",
+    pdf_backend: str = "matplotlib",
 ) -> Optional[str]:
     """
     Generate the code-delay comparison figure (reference vs E6-C, one per
@@ -698,7 +699,8 @@ def generate_e1b_e6c_peak_comparison(
         try:
             saved += plot_code_delay_comparison(
                 int(prn), x6, y6, x1, y1, float(delta), float(gamma_auth_m),
-                float(sample_rate_hz), outdir / f"{fbase}{prn}", test_label=test_label)
+                float(sample_rate_hz), outdir / f"{fbase}{prn}", test_label=test_label,
+                pdf_backend=pdf_backend)
         except Exception as e:
             console_log("SatelliteAuthenticator", f"Warning: plot PRN{prn} failed: {e}")
 
@@ -1067,6 +1069,7 @@ def generate_authentication_plots(
     output_path: Optional[Path] = None,
     correlation_profiles: Optional[Dict[str, Any]] = None,
     sample_rate_hz: float = 20e6,
+    pdf_backend: str = "matplotlib",
 ) -> Optional[Tuple[str, Optional[str]]]:
     """
     Generate interactive authentication visualization plots.
@@ -1351,6 +1354,7 @@ def generate_authentication_plots(
                 sample_rate_hz=sample_rate_hz,
                 output_path=output_path,
                 reference_signal=_ref_sig,
+                pdf_backend=pdf_backend,
             )
         except Exception as e:
             console_log("SatelliteAuthenticator",
@@ -1989,6 +1993,7 @@ def _run_pipeline_legacy(
                     output_path=plots_path,
                     correlation_profiles=correlation_results.get("correlation_profiles"),
                     sample_rate_hz=sample_rate_hz,
+                    pdf_backend=str(config.get("peak_comparison_pdf", "matplotlib") or "matplotlib"),
                 )
                 if plot_result:
                     main_plot, comparison_plot = plot_result

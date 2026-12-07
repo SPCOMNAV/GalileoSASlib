@@ -310,6 +310,8 @@ def _run_pipeline_legacy(
     _debug(f"Using sample rate: {fs_hz/1e6:.2f} MHz")
     
     start_sample = int(data.get("start_sample", 0))
+    # Publication figure of the full-window ECS correlation (one per encrypted PRN)
+    ecs_figure = str(data.get("ecs_correlation_figure", False)).strip().lower() in ("1", "true", "yes")
     num_samples = int(data.get("num_samples", -1))
     
     # Use prn_list from parameter (from ConfigInit / auto-visible) if provided,
@@ -699,6 +701,26 @@ def _run_pipeline_legacy(
                 e6c_mode = "public"
 
             _debug(f"  E6C PRN {prn}: using {e6c_mode} code")
+
+            # Full-window ECS correlation figure (ecs_correlation_PRN<n>.pdf/.tex in
+            # the plots folder), as Figs. 6/7 of the ION GNSS+ 2026 paper.
+            if ecs_figure and e6c_mode == "encrypted (ECS)":
+                try:
+                    from .correlation.ecs_correlation_plot import plot_ecs_full_correlation
+                    try:
+                        from utils.execution_context import get_execution_context
+                        _ctx = get_execution_context()
+                        _fig_dir = (_ctx.get_execution_results_dir("plots") if _ctx.get_execution_id()
+                                    else get_results_subdir("plots"))
+                    except ImportError:
+                        _fig_dir = get_results_subdir("plots")
+                    # the figure covers the WHOLE snapshot file, not only the window
+                    # loaded for the correlation (start_sample / num_samples)
+                    _iq_all = load_samples_sc16_window(str(iq_file_path), 0, -1)
+                    plot_ecs_full_correlation(_iq_all, e6c_code, prn, _fig_dir, fs_hz=fs_hz, logger=_debug)
+                    del _iq_all
+                except Exception as _e:
+                    _debug(f"  E6C PRN {prn}: ECS correlation figure failed: {_e}")
 
             # Doppler for E6C: seed from E6B, but the ECS is correlated as a single
             # 16 ms COHERENT block, so it is far more Doppler-sensitive than the

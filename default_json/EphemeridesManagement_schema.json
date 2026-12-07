@@ -36,6 +36,19 @@
             }
           ],
           "help": "Broadcast ephemerides are available in real-time. Precise ephemerides have higher accuracy but delayed availability."
+        },
+        {
+          "id": "local_ephemerides_file",
+          "label": "Local RINEX navigation file",
+          "type": "string",
+          "component": "input",
+          "width": 12,
+          "default": "",
+          "path": "local_ephemerides_file",
+          "props": {
+            "placeholder": "data/<session>/auxiliary/ephemerides/<file>.rnx"
+          },
+          "help": "Read the broadcast ephemerides from this RINEX navigation file instead of downloading them (relative paths are taken from the SASlib folder). Empty: download."
         }
       ]
     },
