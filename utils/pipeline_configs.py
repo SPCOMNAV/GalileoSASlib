@@ -56,10 +56,12 @@ def list_saved_configs() -> List[Dict[str, Any]]:
 
 def load_pipeline_config(config_path: str) -> Dict[str, Any]:
     """Load a saved pipeline configuration. Relative paths resolve under
-    ``pipeline_configs/``."""
+    ``pipeline_configs/`` first and then against the current directory, so a
+    configuration shipped with a dataset can be run in place."""
     path = Path(config_path)
     if not path.is_absolute():
-        path = PIPELINE_CONFIGS_DIR / path
+        saved = PIPELINE_CONFIGS_DIR / path
+        path = path.resolve() if (path.is_file() and not saved.exists()) else saved
     if not path.exists():
         raise FileNotFoundError(f"Pipeline config not found: {path}")
     with path.open("r", encoding="utf-8") as f:

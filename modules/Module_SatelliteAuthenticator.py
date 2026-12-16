@@ -1402,9 +1402,11 @@ def _run_pipeline_legacy(
        - Skip PRNs with SNR below threshold
        - Apply authentication test (Equation 21)
     
-    4. POSITION AUTHENTICATION (Equation 22)
-       - Position is authenticated if ALL PRNs pass the test
-       - ∏(ξ_k) = 1 → Position Authenticated
+    4. OVERALL RANGE VERDICT (Equation 22)
+       - all_evaluated_ranges_authenticated is True if ALL evaluated PRNs pass
+       - ∏(ξ_k) = 1 → all evaluated ranges authenticated
+       - This is not a position verdict: position authentication is
+         not evaluated by this block
     
     5. OUTPUT RESULTS
        - Save JSON results to execution directory
@@ -1424,7 +1426,10 @@ def _run_pipeline_legacy(
     Returns:
         Dictionary containing:
         - success: Boolean indicating pipeline completion
-        - position_authenticated: Boolean result of Equation (22)
+        - generated_at_utc: UTC time at which this result was generated (not
+          the capture time of the snapshot), format YYYYMMDDTHHMMSSZ
+        - all_evaluated_ranges_authenticated: Boolean result of Equation (22),
+          True if every evaluated range passed (not a position verdict)
         - authenticated_count: Number of authenticated PRNs
         - failed_count: Number of failed PRNs
         - skipped_count: Number of skipped PRNs
@@ -1904,8 +1909,9 @@ def _run_pipeline_legacy(
 
         authentication_results.append(result_dict)
     
-    # Calculate overall position authentication (equation 22)
-    # Position is authenticated if all measurements are authenticated
+    # Overall range verdict (equation 22): True if every evaluated range passed.
+    # This block only evaluates ranges; position authentication is
+    # not evaluated by this block.
     all_authenticated = (authenticated_count > 0 and failed_count == 0)
     
     # Convert thresholds to samples for display
@@ -1916,10 +1922,11 @@ def _run_pipeline_legacy(
     
     result = {
         "success": True,
-        "timestamp": timestamp,
+        # When this result was generated (UTC), not the snapshot capture time
+        "generated_at_utc": timestamp,
         
-        # Overall authentication status
-        "position_authenticated": all_authenticated,
+        # Overall range authentication status (equation 22)
+        "all_evaluated_ranges_authenticated": all_authenticated,
         "authenticated_count": authenticated_count,
         "failed_count": failed_count,
         "skipped_count": skipped_count,
@@ -2075,7 +2082,7 @@ def run_pipeline(
         },
         "artifacts": {"plot": plot_path} if plot_path else {},
         "summary": {
-            "position_authenticated": raw.get("position_authenticated") if isinstance(raw, dict) else None,
+            "all_evaluated_ranges_authenticated": raw.get("all_evaluated_ranges_authenticated") if isinstance(raw, dict) else None,
             "authenticated_count": raw.get("authenticated_count") if isinstance(raw, dict) else 0,
             "failed_count": raw.get("failed_count") if isinstance(raw, dict) else 0,
             "skipped_count": raw.get("skipped_count") if isinstance(raw, dict) else 0,
@@ -2099,13 +2106,13 @@ def _build_summary(
     
     if all_authenticated:
         return (
-            f"POSITION AUTHENTICATED ({confidence:.1f}% confidence)\n"
-            f"   All {authenticated_count} PRN(s) verified successfully"
+            f"ALL EVALUATED RANGES AUTHENTICATED ({confidence:.1f}% confidence)\n"
+            f"   All {authenticated_count} PRN range(s) verified successfully"
         )
     elif failed_count > 0:
         return (
-            f"POSITION NOT AUTHENTICATED\n"
-            f"   {failed_count} PRN(s) failed verification\n"
+            f"RANGE AUTHENTICATION FAILED\n"
+            f"   {failed_count} PRN range(s) failed verification\n"
             f"   {authenticated_count} authenticated, {skipped_count} skipped"
         )
     elif authenticated_count == 0:
@@ -2152,7 +2159,7 @@ def quick_authenticate(
         kappa: Confidence factor (default 3.0 for 99.7%)
         
     Returns:
-        Tuple of (is_authenticated, summary_message)
+        Tuple of (all_evaluated_ranges_authenticated, summary_message)
     """
     result = run_pipeline({
         "correlation_results": correlation_results,
@@ -2160,7 +2167,10 @@ def quick_authenticate(
         "save_results": False,
     })
     
-    return result["position_authenticated"], result["summary"]
+    # run_pipeline returns the contract-1.0 envelope; the verdict and the
+    # human-readable summary are in the raw result, under "data".
+    raw = result.get("data") or {}
+    return raw.get("all_evaluated_ranges_authenticated", False), raw.get("summary", "")
 
 
 # ─────────────────────────────────────────────────────────────────────────────

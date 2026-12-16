@@ -957,6 +957,8 @@ def _run_pipeline_legacy(
         # Quality gate: reject weak detections
         ppsp = res.get("ppsp_db", 99.0)
         cn0 = res.get("cn0_dbhz", 0.0)
+        if cn0 is None:           # not estimable (JSON null), same as -inf
+            cn0 = float("-inf")
         if ppsp < min_ppsp_db:
             _debug(f"  PRN {prn} rejected: PPSP={ppsp:.1f} dB < {min_ppsp_db:.1f} dB")
             rejected_prns.append(prn)

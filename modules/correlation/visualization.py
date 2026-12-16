@@ -1335,9 +1335,16 @@ def _build_summary_table(summary_rows: List[Dict]) -> str:
         </thead>
         <tbody>
     """
+    def _fmt_db(v):
+        # None: not estimable (results re-loaded from JSON, where a non-finite
+        # estimate is exported as null); -inf: in-memory result.
+        if v is None:
+            return "n/a"
+        return f"{v:.2f}" if v > float('-inf') else "-∞"
+
     for row in summary_rows:
-        cn0_str = f"{row['cn0_dbhz']:.2f}" if row['cn0_dbhz'] > float('-inf') else "-∞"
-        snr_str = f"{row['snr_db']:.2f}" if row['snr_db'] > float('-inf') else "-∞"
+        cn0_str = _fmt_db(row['cn0_dbhz'])
+        snr_str = _fmt_db(row['snr_db'])
         html += f"""
             <tr>
                 <td><strong>{row["band"]}</strong></td><td><strong>{row["prn"]}</strong></td>

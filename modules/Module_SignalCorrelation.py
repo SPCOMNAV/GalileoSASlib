@@ -8,6 +8,7 @@ Main entry point: run_pipeline()
 """
 from __future__ import annotations
 
+import json
 import math
 from pathlib import Path
 from typing import Any, Dict, Mapping, Optional
@@ -628,12 +629,18 @@ def _run_pipeline_legacy(
             snr_output_db_e6b = 10.0 * math.log10(snr_like_e6b) if snr_like_e6b > 0 else float("-inf")
 
             # C/N0 estimation using Gonzalo-Salcedo method
+            # caf_peak_complex_e6b comes from caf_coh, which perform_acquisition
+            # resets every PDI block: it is the peak of ONE coherent block, not
+            # the ni_periods_e6-block NPDI sum. The estimator must therefore be
+            # told ni=1; passing ni_periods_e6 biased C/N0 low by ~10*log10(ni)
+            # (-16 dB for ni=40) and drove weak peaks to -inf. Same correction as
+            # the E1-B path.
             nscode_e6b = int(fs_hz / E6_CHIP_RATE_HZ * E6_CODE_LENGTH_CHIPS)
             cn0_dbhz_e6b = estimate_cn0_gonzalo_salcedo(
                 signal_rx=iq_full,
                 caf_peak_complex=caf_peak_complex_e6b,
                 nscode=nscode_e6b,
-                nc=nc_coherent_e6, ni=ni_periods_e6, fs_hz=fs_hz,
+                nc=nc_coherent_e6, ni=1, fs_hz=fs_hz,
                 t_int_ref_ms=1.0
             )
 
@@ -853,16 +860,16 @@ def _run_pipeline_legacy(
 
             # C/N0
             nscode_e6c = int(fs_hz / E6_CHIP_RATE_HZ * len(e6c_code))
-            # Use the coherent/non-coherent counts ACTUALLY used in this
-            # acquisition (_ncoh_e6c/_npdi_e6c), not the raw config. For the ECS
-            # these are 1/1 (a single 16 ms coherent integration); passing the
-            # config ni_periods_e6 (e.g. 40) here biased C/N0 by -10log10(ni)
-            # (~-16 dB for ni=40).
+            # caf_peak_complex_e6c is the peak of ONE coherent integration of
+            # _ncoh_e6c periods regardless of the acquisition's n_pdi (caf_coh is
+            # reset every PDI block), so the estimator must be told ni=1. For the
+            # ECS n_pdi was already 1; for the public code, passing n_pdi biased
+            # C/N0 low by ~10*log10(ni).
             cn0_dbhz_e6c = estimate_cn0_gonzalo_salcedo(
                 signal_rx=iq_full,
                 caf_peak_complex=caf_peak_complex_e6c,
                 nscode=nscode_e6c,
-                nc=_ncoh_e6c, ni=_npdi_e6c, fs_hz=fs_hz,
+                nc=_ncoh_e6c, ni=1, fs_hz=fs_hz,
                 t_int_ref_ms=1.0
             )
 
@@ -1203,6 +1210,24 @@ def run_pipeline(
         "correlation_profiles": raw.get("correlation_profiles", {}),
     }
     plot_path = raw.get("plot_path")
+    # Persist the measurements (not the CAF profiles) of this execution.
+    # Non-finite values are exported as null (RFC 8259 has no Infinity/NaN). In
+    # practice this only concerns cn0_dbhz, when the estimator has no finite
+    # result; the in-memory value stays -inf. null means "C/N0 not estimable",
+    # not 0 dB-Hz and not "no signal" (see ppsp_db / snr_output_db).
+    try:
+        from utils.execution_context import get_execution_context
+        from utils.io_helpers import json_safe
+        _ctx = get_execution_context()
+        if _ctx.get_execution_id():
+            _out = Path(_ctx.get_execution_results_dir()) / "correlation_results.json"
+            with open(_out, "w", encoding="utf-8") as _f:
+                json.dump(json_safe({k: v for k, v in correlation_results.items()
+                                     if k != "correlation_profiles"}),
+                          _f, indent=1, default=str, allow_nan=False)
+            _debug(f"Correlation results saved to: {_out}")
+    except Exception as _exc:
+        _debug(f"Could not save correlation_results.json (non-fatal): {_exc}")
     return {
         "outputs": {
             "correlation_results": correlation_results,

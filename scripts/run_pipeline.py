@@ -80,6 +80,12 @@ def _save(name: str | None) -> None:
 
 
 def main(argv: list[str]) -> int:
+    # On Windows, redirected output uses the ANSI code page, which lacks some of
+    # the characters in the logs: replace them instead of raising an error.
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="replace")
+
     if not argv:
         _print_header("SAS Pipeline — Running with current configuration")
         pipeline = Pipeline(MODULE_REGISTRY, PIPELINE_ORDER)

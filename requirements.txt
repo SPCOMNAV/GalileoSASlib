@@ -1,5 +1,5 @@
 # Galileo SASlib - Python dependencies
-# Requires Python >= 3.11 (matplotlib 3.11); the June 2026 results used Python 3.12.
+# Requires Python >= 3.11 (matplotlib 3.11); the June 2026 results used Python 3.12.10.
 #
 # Quick install:  pip install -r requirements.txt
 #
@@ -27,6 +27,10 @@ kaleido==1.3.0                # static export of Plotly figures (PNG/PDF/SVG)
 Pillow==12.2.0                # image handling in the correlation plots
 SciencePlots==2.2.2           # publication matplotlib styles (science, ieee)
 
+# --- Ionospheric correction ---
+nequick==1.0.0                # per-PRN NeQuick-G correction, used by the June 2026 configurations
+                              #   (SatelliteAuthenticator.iono_correction = "nequick"); requires numpy < 2
+
 # --- Remote RECS/key retrieval over SSH ---
 paramiko==5.0.0               # SSH tunnel used by BGDandRECSdownloader
 
@@ -34,7 +38,3 @@ paramiko==5.0.0               # SSH tunnel used by BGDandRECSdownloader
 # Install only the ones you need for the corresponding output.
 # skyfield                    # TLE-based skyplot (utils/skyplot.py)
 # tikzplotly                  # export Plotly figures to TikZ/LaTeX .tex (SatelliteAuthenticator)
-# nequick                     # per-PRN NeQuick-G ionospheric correction
-#                             #   (SatelliteAuthenticator.iono_correction = "nequick"; compiled
-#                             #    JRC binding, may require numpy < 2; otherwise the authenticator
-#                             #    falls back to a scalar ionospheric model)
