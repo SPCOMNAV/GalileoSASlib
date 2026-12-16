@@ -1024,7 +1024,10 @@ def _extract_e6_measurements(
             r = by_sig[sig].get(prn)
             if r is None:
                 continue
-            if r.get("ppsp_db", 99.0) < min_ppsp_db or r.get("cn0_dbhz", 0.0) < min_cn0_dbhz:
+            _cn0 = r.get("cn0_dbhz", 0.0)
+            if _cn0 is None:      # not estimable (JSON null), same as -inf
+                _cn0 = float("-inf")
+            if r.get("ppsp_db", 99.0) < min_ppsp_db or _cn0 < min_cn0_dbhz:
                 continue
             # E6C peaks are relative to the ACAS window start (cp_est): use the
             # absolute index the correlator already provides; E6B searches from 0.
@@ -1537,6 +1540,8 @@ def _run_pipeline_legacy(
         # Quality gate: reject weak detections
         ppsp = res.get("ppsp_db", 99.0)
         cn0 = res.get("cn0_dbhz", 0.0)
+        if cn0 is None:           # not estimable (JSON null), same as -inf
+            cn0 = float("-inf")
         if ppsp < min_ppsp_db:
             _debug(f"  PRN {prn} rejected: PPSP={ppsp:.1f} dB < {min_ppsp_db:.1f} dB")
             rejected_prns.append(prn)

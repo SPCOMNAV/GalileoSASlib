@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import copy
 import json
+import math
+import numbers
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -116,6 +118,30 @@ def load_json_file(path: Path) -> Dict[str, Any]:
         return json.loads(path.read_text(encoding="utf-8"))
     except (json.JSONDecodeError, IOError):
         return {}
+
+
+def json_safe(obj: Any) -> Any:
+    """
+    Return a copy of ``obj`` that serialises to strictly valid JSON.
+
+    RFC 8259 (section 6) has no representation for NaN or +/-Infinity, but
+    Python's ``json`` writes them as the bare tokens ``NaN``/``Infinity``,
+    which strict readers reject together with the whole file. Every non-finite
+    real number (Python float, numpy floating) becomes ``None`` -> ``null``;
+    everything else is left untouched.
+
+    ``null`` means "no finite estimate available". It must not be read as 0
+    nor as "no signal": a C/N0 of null can coexist with a detected correlation
+    peak (see ppsp_db / snr_output_db).
+    """
+    if isinstance(obj, dict):
+        return {k: json_safe(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [json_safe(v) for v in obj]
+    if (isinstance(obj, numbers.Real) and not isinstance(obj, numbers.Integral)
+            and not math.isfinite(obj)):
+        return None
+    return obj
 
 
 def save_json_file(path: Path, data: Dict[str, Any]) -> None:

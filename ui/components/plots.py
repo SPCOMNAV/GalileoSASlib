@@ -205,7 +205,7 @@ def build_authenticator_plot(authenticator_data: Optional[Dict[str, Any]]) -> An
 
     # Unwrap contract-1.0 result {outputs, artifacts, summary(dict), data} into the
     # flat legacy dict the rest of this function expects (summary as a string,
-    # position_authenticated/…, plot_file at top level).
+    # all_evaluated_ranges_authenticated/…, plot_file at top level).
     if isinstance(authenticator_data, dict) and isinstance(authenticator_data.get("summary"), dict):
         authenticator_data = (
             authenticator_data.get("data")
@@ -216,7 +216,11 @@ def build_authenticator_plot(authenticator_data: Optional[Dict[str, Any]]) -> An
     # Build authentication summary from data
     if authenticator_data:
         # Build summary card
-        position_auth = authenticator_data.get("position_authenticated", False)
+        # Range verdict of equation (22). Results saved by earlier releases carry
+        # the old key "position_authenticated" (same meaning): accept both.
+        ranges_auth = authenticator_data.get(
+            "all_evaluated_ranges_authenticated",
+            authenticator_data.get("position_authenticated", False))
         auth_count = authenticator_data.get("authenticated_count", 0)
         failed_count = authenticator_data.get("failed_count", 0)
         skipped_count = authenticator_data.get("skipped_count", 0)
@@ -226,10 +230,10 @@ def build_authenticator_plot(authenticator_data: Optional[Dict[str, Any]]) -> An
             summary_text = str(summary_text)
         
         # Determine color based on authentication result
-        if position_auth:
+        if ranges_auth:
             color = "success"
             icon = "fa-check-circle"
-            title = "POSITION AUTHENTICATED"
+            title = "ALL RANGES AUTHENTICATED"
         elif failed_count > 0:
             color = "danger"
             icon = "fa-times-circle"

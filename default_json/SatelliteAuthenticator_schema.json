@@ -471,9 +471,9 @@
     ],
     "outputs": [
       {
-        "id": "position_authenticated",
-        "label": "Position Authenticated",
-        "path": "position_authenticated"
+        "id": "all_evaluated_ranges_authenticated",
+        "label": "All Evaluated Ranges Authenticated",
+        "path": "all_evaluated_ranges_authenticated"
       },
       {
         "id": "authenticated_count",

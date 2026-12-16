@@ -1,5 +1,5 @@
 # Galileo SASlib - Python dependencies
-# Tested on Python 3.10, 3.11 and 3.12 (Linux and Windows).
+# Requires Python >= 3.11 (numpy 2.3, scipy 1.17); the September 2026 results used Python 3.12.10.
 #
 # Quick install:  pip install -r requirements.txt
 #
@@ -35,7 +35,8 @@ paramiko==5.0.0               # SSH tunnel used by BGDandRECSdownloader
 # tikzplotly                  # export Plotly figures to TikZ/LaTeX .tex (SatelliteAuthenticator)
 # nequick                     # per-PRN NeQuick-G ionospheric correction
 #                             #   (SatelliteAuthenticator.iono_correction = "nequick"/"auto"; compiled
-#                             #    JRC binding, may require numpy < 2; otherwise the authenticator
+#                             #    JRC binding; its metadata asks for numpy < 2, so install it with
+#                             #    pip install --no-deps nequick==1.0.0; otherwise the authenticator
 #                             #    falls back to a scalar ionospheric model)
 # unlzw3                      # decompress .Z (LZW) IONEX TEC maps from chapman.upc.es
 #                             #   (SatelliteAuthenticator.iono_correction = "maps"/"auto"; without it

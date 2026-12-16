@@ -1370,14 +1370,20 @@ def run_pipeline(
     plot_path = raw.get("plot_path")
     # Persist the measurements (not the CAF profiles) so the PVT / APL can be
     # re-run offline on this execution without repeating the correlation.
+    # Non-finite values are exported as null (RFC 8259 has no Infinity/NaN). In
+    # practice this only concerns cn0_dbhz, when the estimator has no finite
+    # result; the in-memory value stays -inf. null means "C/N0 not estimable",
+    # not 0 dB-Hz and not "no signal" (see ppsp_db / snr_output_db).
     try:
         from utils.execution_context import get_execution_context
+        from utils.io_helpers import json_safe
         _ctx = get_execution_context()
         if _ctx.get_execution_id():
             _out = Path(_ctx.get_execution_results_dir()) / "correlation_results.json"
             with open(_out, "w", encoding="utf-8") as _f:
-                json.dump({k: v for k, v in correlation_results.items()
-                           if k != "correlation_profiles"}, _f, indent=1, default=str)
+                json.dump(json_safe({k: v for k, v in correlation_results.items()
+                                     if k != "correlation_profiles"}),
+                          _f, indent=1, default=str, allow_nan=False)
             _debug(f"Correlation results saved to: {_out}")
     except Exception as _exc:
         _debug(f"Could not save correlation_results.json (non-fatal): {_exc}")

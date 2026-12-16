@@ -7,9 +7,9 @@ The implementation follows the Galileo SAS Receiver Guidelines: cryptographic ma
 
 The default time synchronization assumes a recorded snapshot where the IQ timestamp is known with sub-millisecond accuracy; for live snapshots the receiver clock is disciplined with NTP at acquisition time. For a discussion of the underlying signal model, see the Galileo SAS specification and the Galileo OSNMA Receiver Guidelines.
 
-Version: **1.2**
+Version: **1.2.1**
 
-Supports Python 3.10, 3.11 and 3.12. Tested on Linux and Windows.
+Supports Python 3.11 and 3.12 (required by the pinned package versions). Tested on Linux and Windows.
 
 Galileo SASlib Features
 ---
@@ -80,9 +80,9 @@ Or install them directly with `pip`:
 $ pip install numpy scipy matplotlib requests pycryptodome dash dash-bootstrap-components dash-mantine-components dash-diagram plotly kaleido Pillow SciencePlots paramiko
 ```
 
-The AES backend can be either `pycryptodome` (default) or `cryptography`. Install only one. The optional extras `skyfield` (TLE-based skyplot) and `tikzplotly` (TikZ / LaTeX figure export) are only needed for those specific outputs. The per-PRN NeQuick-G ionospheric correction is optional (`pip install nequick`, used when `SatelliteAuthenticator.iono_correction = "nequick"`); without it the authenticator falls back to a scalar ionospheric model.
+The AES backend can be either `pycryptodome` (default) or `cryptography`. Install only one. The optional extras `skyfield` (TLE-based skyplot) and `tikzplotly` (TikZ / LaTeX figure export) are only needed for those specific outputs. The per-PRN NeQuick-G ionospheric correction is optional (`pip install --no-deps nequick==1.0.0`, used when `SatelliteAuthenticator.iono_correction = "nequick"`); without it the authenticator falls back to a scalar ionospheric model.
 
-Once installed, launch the graphical interface with `python SASgraphicInterface.py` (then open http://127.0.0.1:8050), or run a saved pipeline configuration headless with `python scripts/run_pipeline.py <config.json>`.
+Once installed, launch the graphical interface with `python SASgraphicInterface.py` (then open http://127.0.0.1:8050), or run a saved pipeline configuration headless with `python scripts/run_pipeline.py <config.json>`. A relative path is looked up in `pipeline_configs/` first and then in the current directory.
 
 Graphical interface
 ---
@@ -101,6 +101,65 @@ Open `http://127.0.0.1:8050` in a browser. The interface shows the 13 pipeline b
 4. Inspect block outputs, correlation profiles and the E1B vs E6B comparison plot in the result panels.
 
 Pipeline configurations can be exported as JSON snapshots from the GUI for later reruns.
+
+Processing a dataset offline
+---
+
+A recorded dataset can be reprocessed without a network connection with the configuration files distributed with it. The steps below use the GalileoSAS-ION2026 dataset. Each configuration file is tied to one release, given in its name (`<session>_saslib_v<release>.json`):
+
+| Session | Release | Result |
+| --- | --- | --- |
+| `PVT_2026-09-16` | v1.2.1 | range authentication of five satellites, PVT and position-level check |
+| `E14_2026-06-20`, `E18_2026-06-23` | v1.1.1 | range authentication of one satellite (use that release's README) |
+
+1. Get the release and install the pinned packages (this step needs a connection). The reference results were generated with Python 3.12.10 on Windows 11.
+
+   ```
+   $ git clone --branch v1.2.1 https://github.com/SPCOMNAV/GalileoSASlib.git
+   $ cd GalileoSASlib
+   $ python -m venv .venv
+   $ source .venv/bin/activate        # Windows: .venv\Scripts\activate
+   $ pip install -r requirements.txt
+   ```
+
+2. Create a `data/` folder in the repository root and copy the session folder into it, keeping its structure. The paths in the configuration files are relative to the repository root:
+
+   ```
+   GalileoSASlib/
+     data/
+       PVT_2026-09-16/
+         assistance_data/  config/  expected_results/  figures/  recs/  snapshots/  tesla_keys/
+   ```
+
+3. Run the configuration file from the repository root:
+
+   ```
+   $ python scripts/run_pipeline.py data/PVT_2026-09-16/config/PVT_2026-09-16_saslib_v1.2.1.json
+   ```
+
+   The PVT session (13 satellites, 250 ms) takes about 20 minutes on a laptop. Only the time-reference block still tries to reach an NTP server; without a connection it logs a warning and the run continues. The background tiles of the HTML position map also need a connection, the solution does not.
+
+   The message `[TESLAkeyManagement] Error fetching keys: OSNMAlib JSON should be an array of subframes` is also expected: that block only reads the native OSNMAlib format, and RECSDecryption reads the key file of the session directly.
+
+4. Compare the outputs with the `expected_results/` and `figures/` of the session:
+
+| Dataset | Output of the run |
+| --- | --- |
+| `<session>_saslib_v1.2.1_correlation.json` | `executions/<run_id>/correlation_results.json` |
+| `<session>_saslib_v1.2.1_authentication.json` | `results/authentication/authentication_<timestamp>.json` |
+| `<session>_saslib_v1.2.1_position.json` | `results/datasetION/pvt/pvt_snapshot_<timestamp>.json` (solution in `ct_prange.llh`, protection levels in `apl`); the position error is printed in the log |
+| `figures/` | `executions/<run_id>/plots/` (`ecs_correlation_PRN<n>`, `e1b_e6c_peak_comparison_PRN<n>`) |
+
+`generated_at_utc` always differs, and the last digits of the numerical values can change with the platform and the package versions. The authentication test uses `delta_meters` and `gamma_auth_meters`; the absolute `code_delay_*` values are referred to the start of the search window.
+
+The figure PDFs compiled from LaTeX need `pdflatex` (TeX Live or MiKTeX); without it the matplotlib PDF is written instead.
+
+To process another recorded dataset, start from one of these configuration files and change the inputs:
+
+  * `ConfigInit.rf_input_path_e1` / `rf_input_path_e6`, `recs_directory`, `tesla_file_path`: snapshots, RECS files and TESLA keys.
+  * `AlmanacManagement.local_almanac_file`, `EphemeridesManagement.local_ephemerides_file`: almanac and RINEX navigation file.
+  * `SatelliteAuthenticator.local_ionex_file`: IONEX map.
+  * `PVTComputation.weather_pressure_hpa`, `weather_temperature_c`, `weather_humidity_pct`: surface weather for the tropospheric model.
 
 Programmatic execution
 ---
@@ -205,10 +264,10 @@ Each block logs through the shared `console_log` helper, which routes both to th
 
   * `execution.json` — the full pipeline configuration used for the run.
   * `plots/` — correlation HTML / PNG plots produced by the SignalCorrelation block.
-  * `correlation_results.json` — the per-PRN measurements (Doppler, interpolated peak, PPSP, C/N0 per band) so the PVT/APL can be re-run offline: `python scripts/run_pvt_offline.py <run_id> [--rinex FILE]`.
+  * `correlation_results.json` — the per-PRN measurements (Doppler, interpolated peak, PPSP, C/N0 per band) so the PVT/APL can be re-run offline: `python scripts/run_pvt_offline.py <run_id> [--rinex FILE]`. `cn0_dbhz` is `null` when the C/N0 estimator has no finite result; this means "not estimable", not 0 dB-Hz and not "no signal" (`ppsp_db` and `snr_output_db` still describe the peak).
   * Per-block intermediate artifacts (decrypted ECS, parsed unitary RECS files, etc.).
 
-The authentication result for each PRN is written to `results/authentication/authentication_<timestamp>.json`.
+The authentication result for each PRN is written to `results/authentication/authentication_<timestamp>.json`. Its overall fields are `generated_at_utc` (when the result was generated, not when the snapshot was captured) and `all_evaluated_ranges_authenticated` (every evaluated range passed the test). It is a range-level verdict; the position-level verdict is `apl.position_authenticated` in the PVTComputation output.
 
 License
 ===
