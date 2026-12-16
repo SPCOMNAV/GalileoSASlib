@@ -10,7 +10,7 @@
 # --- Core signal processing ---
 numpy==1.26.4
 scipy==1.13.1
-matplotlib==3.11.0
+matplotlib==3.11.1            # June used 3.11.0, which drops the minus signs in PDFs with LaTeX text
 requests==2.34.2
 pycryptodome==3.23.0          # AES backend (default). Alternative: cryptography (install only one)
 
