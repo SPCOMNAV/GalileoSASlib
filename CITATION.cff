@@ -1,0 +1,88 @@
+cff-version: 1.2.0
+message: If you use Galileo SASlib in your research, please cite the corresponding software
+  release using its version-specific DOI.
+type: software
+title: 'Galileo SASlib: An Open-Source Python Library for Galileo Signal Authentication'
+authors:
+- given-names: Rafael
+  family-names: Terris-Gallego
+  affiliation: Universitat Autònoma de Barcelona (UAB), CERES, IEEC, Barcelona, Spain
+  orcid: https://orcid.org/0000-0003-2086-508X
+- given-names: Oscar
+  family-names: Sarda-Martin
+  affiliation: Universitat Autònoma de Barcelona (UAB), CERES, IEEC, Barcelona, Spain
+  orcid: https://orcid.org/0009-0008-6108-5673
+- given-names: Enrique
+  family-names: Takiguchi-Medina
+  affiliation: Universitat Autònoma de Barcelona (UAB), CERES, IEEC, Barcelona, Spain
+  orcid: https://orcid.org/0009-0007-0043-5978
+- given-names: Aleix
+  family-names: Galan-Figueras
+  affiliation: KU Leuven, Leuven, Belgium
+  orcid: https://orcid.org/0000-0002-5762-6982
+- given-names: José A.
+  family-names: López-Salcedo
+  affiliation: Universitat Autònoma de Barcelona (UAB), CERES, IEEC, Barcelona, Spain
+  orcid: https://orcid.org/0000-0002-5392-6005
+- given-names: Gonzalo
+  family-names: Seco-Granados
+  affiliation: Universitat Autònoma de Barcelona (UAB), CERES, IEEC, Barcelona, Spain
+  orcid: https://orcid.org/0000-0003-2494-6872
+- given-names: Ignacio
+  family-names: Fernandez-Hernandez
+  affiliation: DG DEFIS, European Commission, Brussels, Belgium
+  orcid: https://orcid.org/0000-0002-9308-1668
+contact:
+- given-names: Rafael
+  family-names: Terris-Gallego
+  affiliation: Universitat Autònoma de Barcelona (UAB), CERES, IEEC, Barcelona, Spain
+  orcid: https://orcid.org/0000-0003-2086-508X
+  email: rafael.terris@uab.cat
+- given-names: Oscar
+  family-names: Sarda-Martin
+  affiliation: Universitat Autònoma de Barcelona (UAB), CERES, IEEC, Barcelona, Spain
+  orcid: https://orcid.org/0009-0008-6108-5673
+  email: oscar.sarda@autonoma.cat
+- given-names: Aleix
+  family-names: Galan-Figueras
+  affiliation: KU Leuven, Leuven, Belgium
+  orcid: https://orcid.org/0000-0002-5762-6982
+  email: aleix.galan@kuleuven.be
+repository-code: https://github.com/SPCOMNAV/GalileoSASlib
+license: EUPL-1.2
+abstract: Galileo SASlib is an open-source Python library for the end-to-end processing of
+  the Galileo Signal Authentication Service (SAS). Its main functionalities include RECS
+  retrieval and parsing, E6/E1 snapshot management, OSNMA TESLA key retrieval, RECS
+  decryption, ECS correlation and detection, range authentication, and position
+  computation.
+keywords:
+- Galileo
+- GNSS
+- Signal authentication
+- Galileo SAS
+- Galileo ACAS
+- Galileo OSNMA
+- Snapshot processing
+- Range authentication
+- PVT authentication
+- Python
+references:
+- type: conference-paper
+  title: 'SASlib: An Open Python Library for Galileo Signal Authentication Service (SAS)'
+  authors:
+  - given-names: Rafael
+    family-names: Terris-Gallego
+  - given-names: Oscar
+    family-names: Sarda-Martin
+  - given-names: Enrique
+    family-names: Takiguchi-Medina
+  - given-names: Aleix
+    family-names: Galan-Figueras
+  - given-names: José A.
+    family-names: López-Salcedo
+  - given-names: Gonzalo
+    family-names: Seco-Granados
+  - given-names: Ignacio
+    family-names: Fernandez-Hernandez
+  year: 2026
+  doi: 10.1109/NAVITEC202669090.2026.11692550
