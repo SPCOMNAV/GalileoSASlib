@@ -1,0 +1,63 @@
+{
+  "title": "Galileo SASlib: An Open-Source Python Library for Galileo Signal Authentication",
+  "upload_type": "software",
+  "creators": [
+    {
+      "name": "Terris-Gallego, Rafael",
+      "affiliation": "Universitat Autònoma de Barcelona (UAB), CERES, IEEC, Barcelona, Spain",
+      "orcid": "0000-0003-2086-508X"
+    },
+    {
+      "name": "Sarda-Martin, Oscar",
+      "affiliation": "Universitat Autònoma de Barcelona (UAB), CERES, IEEC, Barcelona, Spain",
+      "orcid": "0009-0008-6108-5673"
+    },
+    {
+      "name": "Takiguchi-Medina, Enrique",
+      "affiliation": "Universitat Autònoma de Barcelona (UAB), CERES, IEEC, Barcelona, Spain",
+      "orcid": "0009-0007-0043-5978"
+    },
+    {
+      "name": "Galan-Figueras, Aleix",
+      "affiliation": "KU Leuven, Leuven, Belgium",
+      "orcid": "0000-0002-5762-6982"
+    },
+    {
+      "name": "López-Salcedo, José A.",
+      "affiliation": "Universitat Autònoma de Barcelona (UAB), CERES, IEEC, Barcelona, Spain",
+      "orcid": "0000-0002-5392-6005"
+    },
+    {
+      "name": "Seco-Granados, Gonzalo",
+      "affiliation": "Universitat Autònoma de Barcelona (UAB), CERES, IEEC, Barcelona, Spain",
+      "orcid": "0000-0003-2494-6872"
+    },
+    {
+      "name": "Fernandez-Hernandez, Ignacio",
+      "affiliation": "DG DEFIS, European Commission, Brussels, Belgium",
+      "orcid": "0000-0002-9308-1668"
+    }
+  ],
+  "description": "Galileo SASlib is an open-source Python library for the end-to-end processing of the Galileo Signal Authentication Service (SAS). Its main functionalities include RECS retrieval and parsing, E6/E1 snapshot management, OSNMA TESLA key retrieval, RECS decryption, ECS correlation and detection, range authentication, and position computation.",
+  "license": "eupl-1.2",
+  "language": "eng",
+  "keywords": [
+    "Galileo",
+    "GNSS",
+    "Signal authentication",
+    "Galileo SAS",
+    "Galileo ACAS",
+    "Galileo OSNMA",
+    "Snapshot processing",
+    "Range authentication",
+    "PVT authentication",
+    "Python"
+  ],
+  "related_identifiers": [
+    {
+      "identifier": "10.1109/NAVITEC202669090.2026.11692550",
+      "relation": "references",
+      "resource_type": "publication-conferencepaper"
+    }
+  ]
+}
